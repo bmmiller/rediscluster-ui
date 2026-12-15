@@ -217,11 +217,12 @@ def render_notes(tag: str, cwd: Path = ROOT) -> str:
 def set_version(version: str, root: Path = ROOT) -> None:
     init = root / "app" / "__init__.py"
     s = init.read_text(encoding="utf-8")
-    init.write_text(re.sub(r'__version__ = "[^"]*"', f'__version__ = "{version}"', s), encoding="utf-8")
+    init.write_text(re.sub(r'__version__ = "[^"]*"', f'__version__ = "{version}"', s),
+                    encoding="utf-8", newline="\n")
     dockerfile = root / "Dockerfile"
     s = dockerfile.read_text(encoding="utf-8")
     dockerfile.write_text(re.sub(r'(org\.opencontainers\.image\.version=)"[^"]*"', rf'\1"{version}"', s),
-                          encoding="utf-8")
+                          encoding="utf-8", newline="\n")
     # Compose files pin the released GHCR image: ...:${RCM_VERSION:-<version>}
     for compose in sorted(root.glob("docker-compose*.yml")):
         s = compose.read_text(encoding="utf-8")

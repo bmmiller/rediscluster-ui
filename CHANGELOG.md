@@ -1,21 +1,52 @@
 # Changelog
 
-This project uses calendar versioning: `vYYYY.MM.N`.
+All notable changes to this project are listed here. This file is generated
+from the git history by `scripts/changelog.py`; do not edit it by hand.
+Versions follow calendar versioning: `vYYYY.MM.N`.
 
 ## v2026.12.1 — 2026-12-15
 
-First release.
+### Added
 
-### Features
-- Monitor multiple Redis Clusters from one web UI. Give any one node and the whole cluster is discovered; discovered nodes are kept as fallback seeds.
-- Password authentication with an optional ACL username, plus optional TLS (custom CA, mutual TLS, or verification off). Stored passwords and keys are encrypted at rest.
-- Address mapping for NAT and Docker setups.
-- Live health checks and metrics for each cluster and node, streamed over SSE, with charts, a hash-slot map, replication lag and topology events.
-- Node drill-down: slow log, clients, latency, config (secrets masked) and raw `INFO`.
-- Promote a replica to master with `CLUSTER FAILOVER` in graceful, `FORCE` or `TAKEOVER` mode.
-- Users with viewer, operator and admin roles; Argon2id password hashing, password policy, login lockout, session revocation, and forced password change enforced by the server.
-- Audit log of sign-ins, user and cluster changes, and failovers.
-- PostgreSQL or SQLite backend.
-- Light, dark or auto theme, saved per user.
-- Docker image, Compose files for PostgreSQL and SQLite, and demo clusters (plain and TLS) with synthetic load.
-- Test suite: 108 tests on SQLite, using an in-memory fake Redis Cluster.
+- Initial version of Redis Cluster Manager web UI ([`9123069`](https://github.com/bmmiller/rediscluster-ui/commit/91230693d5de68bf32de78ec678cee727396a5d6cfc611bcf052b382b3fdefef))
+  - Monitor multiple Redis Clusters; discover all nodes from one seed
+  - Password auth (optional ACL user), optional TLS / mutual TLS
+  - Live health checks, per-node metrics and charts over SSE
+  - Replica promotion via CLUSTER FAILOVER (graceful, FORCE, TAKEOVER)
+  - Users with viewer/operator/admin roles, Argon2id hashing, audit log
+  - PostgreSQL or SQLite backend; per-user light/dark theme
+  - Dockerfile, docker-compose (Postgres or SQLite) and demo clusters
+- Add SQLite test suite and prepare v2026.12.1 release ([`7d91564`](https://github.com/bmmiller/rediscluster-ui/commit/7d9156465b1cc232fc80476bb050acb5922a113b5d7dea552f3c188b9a5e6933))
+  - 108 pytest tests on a temporary SQLite database with an in-memory fake Redis Cluster: security, auth, users/RBAC, clusters API, monitoring, health rules, failover, TLS options and database behaviour
+  - Enforce admin-forced password changes on the server, not only in the UI
+  - Clearer password policy error messages
+  - Version 2026.12.1 in app, /healthz, /api/me, sidebar and image label
+  - CHANGELOG, test and versioning docs in README
+- Add generated changelogs, release workflow and GHCR images ([`04feb9e`](https://github.com/bmmiller/rediscluster-ui/commit/04feb9e76f63d190f4026702107450315c0455d40990b94944f4f31677601102))
+  - scripts/changelog.py builds CHANGELOG.md and per-tag release notes from git history (Conventional Commit prefixes or leading verb decide the section)
+  - --release vX sets the version in the app, Dockerfile and Compose files
+  - Release workflow on v* tags: version check, tests, multi-arch image push to ghcr.io/bmmiller/rediscluster-ui, GitHub Release with generated notes
+  - CI workflow: tests and Docker build on pushes to main and pull requests
+  - Compose files pull the released GHCR image; docker-compose.build.yml builds from source instead
+  - Tests for the changelog generator
+- Add console, data explorer, configuration, HTTPS, email invites ([`6b1f806`](https://github.com/bmmiller/rediscluster-ui/commit/6b1f80685eb4e606b4ffd774aae7c6aba38ef3a3dcb924f729665fe6a69c7003))
+  - CLI console: redis-cli style commands with slot routing, MOVED/ASK handling, fan-out to masters/all/one node, blocked and confirm-first commands, audit of command name and first argument.
+  - Data explorer: cluster-wide SCAN with paging and type filter, key details for every type, delete with UNLINK.
+  - Configuration tab: all settings by category with help text, values that differ across nodes, live CONFIG SET on a node/masters/all and CONFIG REWRITE. Demo nodes now start from a config file.
+  - Certificates: HTTPS for the web UI from PEM, PKCS#12 or self-signed, validated and applied live; optional HTTP to HTTPS redirect. New entry point app.serve runs the HTTP and HTTPS listeners.
+  - Email delivery (SMTP) settings with test email; invite users by email, single-use expiring links, resend, password reset links.
+  - Users: rename, change email, reset password (email link or temporary password). My settings page behind a gear next to the signed-in user; version shown under the brand; equal theme buttons; sign-out icon.
+  - Session cookie is Secure automatically over HTTPS; static assets are cache-busted by content hash.
+  - Python 3.15 base image and Actions updates (setup-python 7, setup-buildx 4, login 4, build-push 7); CI checks JS syntax.
+  - Tests for all of the above; README and screenshots updated.
+
+### Fixed
+
+- Fix known CVEs in dependencies and Docker image; fix CI checkout ([`19e774d`](https://github.com/bmmiller/rediscluster-ui/commit/19e774da71417ed25392253c468ad9cb33a6932f2020be627e9cc95fb1beb36e))
+  - Upgrade dependencies to patched releases (pip-audit clean): PyJWT 2.15.1 (17 CVEs), cryptography 51.0.1 (7), Starlette 1.10.0 via FastAPI 0.168.1 (7), pytest 9.2.0 (1); also redis 8.2.1, SQLAlchemy 2.1.10, uvicorn 0.57.0
+  - Sign session tokens with a 32-byte SHA-256-derived key, require exp/iat/sub claims, warn when SECRET_KEY is shorter than 32 characters
+  - Docker image: apply Debian security updates at build time and remove pip, setuptools and wheel from the final image (no fixable high/medium CVEs left)
+  - CI: check out with git directly, since actions/checkout cannot fetch from a SHA-256 repository; audit dependencies with pip-audit in CI and releases
+  - Dependabot for pip, Docker and GitHub Actions updates
+
+**Full history:** [v2026.12.1](https://github.com/bmmiller/rediscluster-ui/commits/v2026.12.1)
