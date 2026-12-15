@@ -98,6 +98,11 @@ def decrypt(value: str | None) -> str | None:
 
 
 # ---------- sessions ----------
+def _signing_key() -> bytes:
+    """HS256 key: SHA-256 of SECRET_KEY, so it is always 32 bytes (RFC 7518 §3.2)."""
+    return hashlib.sha256(b"rcm-session:" + settings.SECRET_KEY.encode()).digest()
+
+
 def create_session_token(user: User) -> str:
     now = datetime.now(timezone.utc)
     payload = {
@@ -106,7 +111,7 @@ def create_session_token(user: User) -> str:
         "iat": now,
         "exp": now + timedelta(hours=settings.SESSION_HOURS),
     }
-    return jwt.encode(payload, settings.SECRET_KEY, algorithm="HS256")
+    return jwt.encode(payload, _signing_key(), algorithm="HS256")
 
 
 def set_session_cookie(response, token: str) -> None:
@@ -120,7 +125,8 @@ def user_from_token(token: str | None, db: Session) -> User | None:
     if not token:
         return None
     try:
-        data = jwt.decode(token, settings.SECRET_KEY, algorithms=["HS256"])
+        data = jwt.decode(token, _signing_key(), algorithms=["HS256"],
+                          options={"require": ["exp", "iat", "sub"]})
     except jwt.PyJWTError:
         return None
     user = db.get(User, int(data.get("sub", 0)))

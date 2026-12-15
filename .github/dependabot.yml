@@ -1,0 +1,14 @@
+# Weekly update PRs for Python dependencies, the Docker base image and the
+# GitHub Actions used by the workflows; security updates are raised immediately.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule: { interval: weekly }
+    open-pull-requests-limit: 10
+  - package-ecosystem: docker
+    directory: /
+    schedule: { interval: weekly }
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }

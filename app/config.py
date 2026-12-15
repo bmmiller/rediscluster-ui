@@ -63,6 +63,10 @@ class Settings:
 
 settings = Settings()
 
+if settings.SECRET_KEY and len(settings.SECRET_KEY) < 32:
+    log.warning("SECRET_KEY is shorter than 32 characters; use a long random value "
+                "(python -c \"import secrets; print(secrets.token_urlsafe(48))\").")
+
 if not settings.SECRET_KEY:
     settings.SECRET_KEY = secrets.token_urlsafe(48)
     log.warning(

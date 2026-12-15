@@ -101,6 +101,31 @@ def test_token_invalidated_by_version_bump_and_deactivation():
         s.close()
 
 
+def test_token_without_expiry_rejected():
+    import jwt as pyjwt
+    s, user = _admin()
+    try:
+        tok = pyjwt.encode({"sub": str(user.id), "ver": 0}, sec._signing_key(), algorithm="HS256")
+        assert sec.user_from_token(tok, s) is None
+    finally:
+        s.close()
+
+
+def test_token_with_alg_none_rejected():
+    import jwt as pyjwt
+    s, user = _admin()
+    try:
+        tok = pyjwt.encode({"sub": str(user.id), "ver": 0, "iat": 0, "exp": 9999999999}, None, algorithm="none")
+        assert sec.user_from_token(tok, s) is None
+    finally:
+        s.close()
+
+
+def test_signing_key_is_32_bytes(monkeypatch):
+    monkeypatch.setattr(settings, "SECRET_KEY", "short")
+    assert len(sec._signing_key()) == 32
+
+
 def test_token_signed_with_other_secret_rejected(monkeypatch):
     s, user = _admin()
     try:

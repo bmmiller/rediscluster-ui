@@ -23,14 +23,21 @@ jobs:
     env:
       TAG: ${{ github.ref_name }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0  # all history and tags: the notes cover commits since the previous tag
+      # actions/checkout always creates a SHA-1 repository and cannot fetch from
+      # this SHA-256 repository, so check out with git directly.
+      - name: Check out (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          AUTH="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git -c http.extraheader="$AUTH" fetch -q --tags --force origin \
+            "+refs/heads/*:refs/remotes/origin/*" "+$GITHUB_REF:refs/remotes/origin/__ref"
+          git checkout -q --detach "$GITHUB_SHA"
+          git log -1 --format='Checked out %H (%s)'
 
-      - name: Fetch annotated tag objects
-        run: git fetch --force --tags origin
-
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
@@ -47,6 +54,9 @@ jobs:
             echo "::error::Tag $TAG does not match app version $VERSION. Run: python scripts/changelog.py --release $TAG"
             exit 1
           fi
+
+      - name: Audit dependencies for known CVEs
+        run: pip-audit -r requirements.txt --desc on
 
       - name: Run tests (SQLite)
         run: pytest

@@ -10,8 +10,18 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     SQLITE_PATH=/data/rcm.db
 
 WORKDIR /srv
+
+# Pick up Debian security fixes released after the base image was built.
+RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
+ && rm -rf /var/lib/apt/lists/*
+
 COPY requirements.txt .
-RUN pip install -r requirements.txt
+# Install dependencies, then remove the packaging tools: they are not needed at
+# runtime, and removing them takes them (and their CVEs) out of the image.
+RUN pip install --upgrade pip && pip install -r requirements.txt \
+ && pip uninstall -y pip setuptools wheel \
+ && rm -rf /usr/local/lib/python3.12/ensurepip/_bundled /root/.cache
 
 RUN useradd --system --uid 10001 --home /srv rcm && mkdir -p /data && chown rcm /data
 COPY app ./app

@@ -1,9 +1,11 @@
-fastapi==0.115.6
-uvicorn[standard]==0.34.0
-SQLAlchemy==2.0.36
-psycopg[binary]==3.2.3
-redis==5.2.1
-argon2-cffi==23.1.0
-cryptography==44.0.0
-PyJWT==2.10.1
-pydantic==2.10.4
+# Runtime dependencies. Audited with pip-audit: no known vulnerabilities (2026-12-15).
+fastapi==0.168.1
+starlette==1.10.0
+uvicorn[standard]==0.57.0
+SQLAlchemy==2.1.10
+psycopg[binary]==3.3.10
+redis==8.2.1
+argon2-cffi==25.1.0
+cryptography==51.0.1
+PyJWT==2.15.1
+pydantic==2.14.4
