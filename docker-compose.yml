@@ -1,0 +1,145 @@
+# Redis Cluster Manager — Web UI + PostgreSQL.
+#
+#   cp .env.example .env        # then edit the secrets
+#   docker compose up -d --build
+#   open http://localhost:8080
+#
+# Optional demo clusters to try it out (6-node plain + 6-node TLS, with load):
+#   docker compose --profile demo up -d --build
+#   then add a cluster with seed 172.28.0.11:6379 (plain) or 172.28.0.21:6379 (TLS).
+#
+# Prefer SQLite? docker compose -f docker-compose.sqlite.yml up -d --build
+
+name: redis-cluster-manager
+
+x-redis-node: &redis-node
+  image: redis:7.4-alpine
+  profiles: ["demo"]
+  restart: unless-stopped
+  command: >
+    redis-server --port 6379 --cluster-enabled yes --cluster-config-file nodes.conf
+    --cluster-node-timeout 5000 --appendonly yes --protected-mode no
+    --requirepass ${DEMO_REDIS_PASSWORD:-DemoClusterPass1!} --masterauth ${DEMO_REDIS_PASSWORD:-DemoClusterPass1!}
+    --latency-monitor-threshold 25 --slowlog-log-slower-than 5000
+
+x-redis-tls-node: &redis-tls-node
+  image: redis:7.4-alpine
+  profiles: ["demo"]
+  restart: unless-stopped
+  depends_on:
+    demo-certs: { condition: service_completed_successfully }
+  volumes: ["demo-certs:/certs:ro"]
+  command: >
+    redis-server --port 0 --tls-port 6379 --cluster-enabled yes --cluster-config-file nodes.conf
+    --cluster-node-timeout 5000 --appendonly yes --protected-mode no
+    --tls-cert-file /certs/redis.crt --tls-key-file /certs/redis.key --tls-ca-cert-file /certs/ca.crt
+    --tls-cluster yes --tls-replication yes --tls-auth-clients optional
+    --requirepass ${DEMO_REDIS_PASSWORD:-DemoClusterPass1!} --masterauth ${DEMO_REDIS_PASSWORD:-DemoClusterPass1!}
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: rcm
+      POSTGRES_USER: rcm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rcm -d rcm"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [backend]
+
+  webui:
+    build: .
+    image: redis-cluster-manager:latest
+    restart: unless-stopped
+    depends_on:
+      db: { condition: service_healthy }
+    environment:
+      DB_BACKEND: postgres
+      POSTGRES_HOST: db
+      POSTGRES_DB: rcm
+      POSTGRES_USER: rcm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      SECRET_KEY: ${SECRET_KEY:?set SECRET_KEY in .env}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      POLL_INTERVAL: ${POLL_INTERVAL:-2}
+    ports: ["${WEBUI_PORT:-8080}:8080"]
+    networks: [backend, redisnet]
+
+  # ---------------------------------------------------------------- demo: plain cluster
+  redis-1: { <<: *redis-node, networks: { redisnet: { ipv4_address: 172.28.0.11 } } }
+  redis-2: { <<: *redis-node, networks: { redisnet: { ipv4_address: 172.28.0.12 } } }
+  redis-3: { <<: *redis-node, networks: { redisnet: { ipv4_address: 172.28.0.13 } } }
+  redis-4: { <<: *redis-node, networks: { redisnet: { ipv4_address: 172.28.0.14 } } }
+  redis-5: { <<: *redis-node, networks: { redisnet: { ipv4_address: 172.28.0.15 } } }
+  redis-6: { <<: *redis-node, networks: { redisnet: { ipv4_address: 172.28.0.16 } } }
+
+  demo-cluster-init:
+    image: redis:7.4-alpine
+    profiles: ["demo"]
+    depends_on: [redis-1, redis-2, redis-3, redis-4, redis-5, redis-6]
+    environment:
+      REDISCLI_AUTH: ${DEMO_REDIS_PASSWORD:-DemoClusterPass1!}
+      NODES: "172.28.0.11:6379 172.28.0.12:6379 172.28.0.13:6379 172.28.0.14:6379 172.28.0.15:6379 172.28.0.16:6379"
+    volumes: ["./demo/cluster-init.sh:/cluster-init.sh:ro"]
+    entrypoint: ["sh", "/cluster-init.sh"]
+    networks: [redisnet]
+
+  # ---------------------------------------------------------------- demo: TLS cluster
+  demo-certs:
+    image: alpine:3.21
+    profiles: ["demo"]
+    volumes: ["demo-certs:/certs", "./demo/gen-certs.sh:/gen-certs.sh:ro"]
+    entrypoint: ["sh", "/gen-certs.sh"]
+
+  redis-tls-1: { <<: *redis-tls-node, networks: { redisnet: { ipv4_address: 172.28.0.21 } } }
+  redis-tls-2: { <<: *redis-tls-node, networks: { redisnet: { ipv4_address: 172.28.0.22 } } }
+  redis-tls-3: { <<: *redis-tls-node, networks: { redisnet: { ipv4_address: 172.28.0.23 } } }
+  redis-tls-4: { <<: *redis-tls-node, networks: { redisnet: { ipv4_address: 172.28.0.24 } } }
+  redis-tls-5: { <<: *redis-tls-node, networks: { redisnet: { ipv4_address: 172.28.0.25 } } }
+  redis-tls-6: { <<: *redis-tls-node, networks: { redisnet: { ipv4_address: 172.28.0.26 } } }
+
+  demo-tls-cluster-init:
+    image: redis:7.4-alpine
+    profiles: ["demo"]
+    depends_on: [redis-tls-1, redis-tls-2, redis-tls-3, redis-tls-4, redis-tls-5, redis-tls-6]
+    environment:
+      REDISCLI_AUTH: ${DEMO_REDIS_PASSWORD:-DemoClusterPass1!}
+      TLS_ARGS: "--tls --cacert /certs/ca.crt"
+      NODES: "172.28.0.21:6379 172.28.0.22:6379 172.28.0.23:6379 172.28.0.24:6379 172.28.0.25:6379 172.28.0.26:6379"
+    volumes: ["demo-certs:/certs:ro", "./demo/cluster-init.sh:/cluster-init.sh:ro"]
+    entrypoint: ["sh", "/cluster-init.sh"]
+    networks: [redisnet]
+
+  # Light synthetic traffic against both demo clusters so the charts move.
+  demo-load:
+    image: redis-cluster-manager:latest
+    profiles: ["demo"]
+    restart: unless-stopped
+    depends_on:
+      demo-cluster-init: { condition: service_completed_successfully }
+      demo-tls-cluster-init: { condition: service_completed_successfully }
+      webui: { condition: service_started }
+    environment:
+      REDIS_PASSWORD: ${DEMO_REDIS_PASSWORD:-DemoClusterPass1!}
+    volumes: ["demo-certs:/certs:ro"]
+    command: ["python", "/srv/demo/loadgen.py"]
+    networks: [redisnet]
+
+networks:
+  backend: {}
+  redisnet:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+
+volumes:
+  pgdata: {}
+  demo-certs: {}

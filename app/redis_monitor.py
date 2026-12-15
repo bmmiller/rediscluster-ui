@@ -1,0 +1,656 @@
+"""Redis Cluster discovery, live monitoring and failover."""
+import asyncio
+import logging
+import os
+import tempfile
+import time
+from collections import deque
+from dataclasses import dataclass, field
+
+import redis.asyncio as aioredis
+from redis.exceptions import RedisError
+
+from .config import settings
+
+log = logging.getLogger("rcm.monitor")
+
+TOTAL_SLOTS = 16384
+
+
+# ------------------------------------------------------------------ config
+@dataclass
+class ConnConfig:
+    """How to connect to every node in one cluster."""
+    cluster_id: int
+    name: str
+    seed_host: str
+    seed_port: int
+    password: str
+    username: str | None = None
+    tls_enabled: bool = False
+    tls_verify: bool = True
+    tls_ca_cert: str | None = None
+    tls_client_cert: str | None = None
+    tls_client_key: str | None = None
+    address_map: dict = field(default_factory=dict)  # "host:port" -> (host, port)
+    known_nodes: list = field(default_factory=list)  # [(host, port)] fallback seeds
+    _tmpfiles: list = field(default_factory=list, repr=False)
+
+    def map_addr(self, host: str, port: int) -> tuple[str, int]:
+        return self.address_map.get(f"{host}:{port}", (host, port))
+
+    def client_kwargs(self) -> dict:
+        kw = dict(
+            password=self.password or None,
+            username=self.username or None,
+            socket_timeout=settings.REDIS_TIMEOUT,
+            socket_connect_timeout=settings.REDIS_TIMEOUT,
+            decode_responses=True,
+            health_check_interval=0,
+            retry_on_timeout=False,
+            max_connections=8,
+        )
+        if self.tls_enabled:
+            kw["ssl"] = True
+            kw["ssl_cert_reqs"] = "required" if self.tls_verify else "none"
+            kw["ssl_check_hostname"] = bool(self.tls_verify)
+            if self.tls_ca_cert:
+                kw["ssl_ca_data"] = self.tls_ca_cert
+            if self.tls_client_cert and self.tls_client_key:
+                if not self._tmpfiles:
+                    self._tmpfiles = [_write_secret_file(self.tls_client_cert),
+                                      _write_secret_file(self.tls_client_key)]
+                kw["ssl_certfile"], kw["ssl_keyfile"] = self._tmpfiles
+        return kw
+
+    def cleanup(self):
+        for p in self._tmpfiles:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        self._tmpfiles = []
+
+
+def _write_secret_file(content: str) -> str:
+    fd, path = tempfile.mkstemp(prefix="rcm-", suffix=".pem")
+    with os.fdopen(fd, "w") as f:
+        f.write(content)
+    os.chmod(path, 0o600)
+    return path
+
+
+def parse_address_map(text: str | None) -> dict:
+    """Lines of 'announced_host:port = reachable_host:port' (for NAT / Docker)."""
+    out = {}
+    for line in (text or "").splitlines():
+        line = line.split("#", 1)[0].strip()
+        if "=" not in line:
+            continue
+        src, dst = (s.strip() for s in line.split("=", 1))
+        dh, _, dp = dst.rpartition(":")
+        if src and dh and dp.isdigit():
+            out[src] = (dh, int(dp))
+    return out
+
+
+# ------------------------------------------------------------------ parsing
+def parse_cluster_nodes(text: str) -> list[dict]:
+    nodes = []
+    for line in text.strip().splitlines():
+        parts = line.split()
+        if len(parts) < 8:
+            continue
+        node_id, addr, flags, master, ping_sent, pong_recv, epoch, link = parts[:8]
+        hostname = ""
+        if "," in addr:
+            addr, hostname = addr.split(",", 1)
+            hostname = hostname.split(",")[0]
+        hostport = addr.split("@")[0]
+        host, _, port = hostport.rpartition(":")
+        flag_list = flags.split(",")
+        slots, migrating = [], []
+        for s in parts[8:]:
+            if s.startswith("["):
+                migrating.append(s)
+            elif "-" in s:
+                a, b = s.split("-")
+                slots.append([int(a), int(b)])
+            else:
+                slots.append([int(s), int(s)])
+        nodes.append({
+            "id": node_id,
+            "host": host or hostname,
+            "hostname": hostname,
+            "port": int(port) if port.isdigit() else 0,
+            "flags": flag_list,
+            "role": "master" if "master" in flag_list else ("replica" if "slave" in flag_list else "unknown"),
+            "master_id": None if master == "-" else master,
+            "myself": "myself" in flag_list,
+            "failing": "fail" in flag_list,
+            "pfail": "fail?" in flag_list,
+            "handshake": "handshake" in flag_list or "noaddr" in flag_list,
+            "config_epoch": int(epoch),
+            "link_state": link,
+            "slots": slots,
+            "slot_count": sum(b - a + 1 for a, b in slots),
+            "migrating": migrating,
+        })
+    return nodes
+
+
+def _num(d: dict, k: str, default=0):
+    v = d.get(k, default)
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def summarize_info(info: dict, prev: dict | None, now: float) -> dict:
+    """Pick useful fields from INFO and compute rates against the previous sample."""
+    hits, misses = _num(info, "keyspace_hits"), _num(info, "keyspace_misses")
+    cpu_total = _num(info, "used_cpu_sys") + _num(info, "used_cpu_user")
+    keys = expires = 0
+    keyspace = {}
+    for k, v in info.items():
+        if k.startswith("db") and k[2:].isdigit() and isinstance(v, dict):
+            keyspace[k] = v
+            keys += int(v.get("keys", 0))
+            expires += int(v.get("expires", 0))
+    errors = sum(
+        int(v.get("count", 0)) if isinstance(v, dict) else 0
+        for k, v in info.items() if k.startswith("errorstat_")
+    )
+    maxmem = _num(info, "maxmemory")
+    used = _num(info, "used_memory")
+    m = {
+        "version": info.get("redis_version") or info.get("valkey_version"),
+        "mode": info.get("redis_mode"),
+        "os": info.get("os"),
+        "uptime": int(_num(info, "uptime_in_seconds")),
+        "role": info.get("role"),
+        "clients": int(_num(info, "connected_clients")),
+        "blocked_clients": int(_num(info, "blocked_clients")),
+        "maxclients": int(_num(info, "maxclients")),
+        "used_memory": int(used),
+        "used_memory_rss": int(_num(info, "used_memory_rss")),
+        "used_memory_peak": int(_num(info, "used_memory_peak")),
+        "maxmemory": int(maxmem),
+        "maxmemory_policy": info.get("maxmemory_policy"),
+        "mem_pct": round(used / maxmem * 100, 1) if maxmem else None,
+        "frag_ratio": _num(info, "mem_fragmentation_ratio", None),
+        "ops": int(_num(info, "instantaneous_ops_per_sec")),
+        "in_kbps": _num(info, "instantaneous_input_kbps"),
+        "out_kbps": _num(info, "instantaneous_output_kbps"),
+        "total_commands": int(_num(info, "total_commands_processed")),
+        "total_connections": int(_num(info, "total_connections_received")),
+        "rejected_connections": int(_num(info, "rejected_connections")),
+        "keyspace_hits": int(hits),
+        "keyspace_misses": int(misses),
+        "hit_rate": round(hits / (hits + misses) * 100, 2) if hits + misses else None,
+        "expired_keys": int(_num(info, "expired_keys")),
+        "evicted_keys": int(_num(info, "evicted_keys")),
+        "keys": keys,
+        "expires": expires,
+        "keyspace": keyspace,
+        "errors_total": errors,
+        "rdb_last_bgsave_status": info.get("rdb_last_bgsave_status"),
+        "rdb_changes_since_last_save": int(_num(info, "rdb_changes_since_last_save")),
+        "rdb_last_save_time": int(_num(info, "rdb_last_save_time")),
+        "rdb_bgsave_in_progress": bool(_num(info, "rdb_bgsave_in_progress")),
+        "aof_enabled": bool(_num(info, "aof_enabled")),
+        "aof_last_write_status": info.get("aof_last_write_status"),
+        "aof_rewrite_in_progress": bool(_num(info, "aof_rewrite_in_progress")),
+        "loading": bool(_num(info, "loading")),
+        "connected_slaves": int(_num(info, "connected_slaves")),
+        "master_repl_offset": int(_num(info, "master_repl_offset")),
+        "master_link_status": info.get("master_link_status"),
+        "master_last_io_seconds_ago": info.get("master_last_io_seconds_ago"),
+        "master_sync_in_progress": bool(_num(info, "master_sync_in_progress")),
+        "slave_repl_offset": int(_num(info, "slave_repl_offset")),
+        "replicas": [
+            {"ip": v.get("ip"), "port": v.get("port"), "state": v.get("state"),
+             "offset": int(v.get("offset", 0)), "lag": v.get("lag")}
+            for k, v in sorted(info.items()) if k.startswith("slave") and k[5:].isdigit() and isinstance(v, dict)
+        ],
+        "cpu_sys": _num(info, "used_cpu_sys"),
+        "cpu_user": _num(info, "used_cpu_user"),
+        "cpu_pct": None,
+        "commands_per_sec": None,
+        "net_in_total": int(_num(info, "total_net_input_bytes")),
+        "net_out_total": int(_num(info, "total_net_output_bytes")),
+        "lazyfree_pending": int(_num(info, "lazyfree_pending_objects")),
+        "_cpu_total": cpu_total,
+        "_ts": now,
+    }
+    if prev and now > prev["_ts"]:
+        dt = now - prev["_ts"]
+        m["cpu_pct"] = round(max(0.0, (cpu_total - prev["_cpu_total"]) / dt * 100), 1)
+        m["commands_per_sec"] = round(max(0, m["total_commands"] - prev["total_commands"]) / dt, 1)
+    return m
+
+
+def node_health(node: dict) -> tuple[str, list[str]]:
+    """Return ('ok'|'warn'|'error', reasons)."""
+    issues_err, issues_warn = [], []
+    if not node.get("reachable"):
+        issues_err.append("unreachable: " + (node.get("error") or "no response"))
+    if node.get("failing"):
+        issues_err.append("flagged FAIL by cluster")
+    elif node.get("pfail"):
+        issues_warn.append("flagged PFAIL (possibly failing)")
+    if node.get("link_state") == "disconnected" and not node.get("myself"):
+        issues_warn.append("cluster bus link disconnected")
+    m = node.get("metrics") or {}
+    if m:
+        if node.get("role") == "replica" and m.get("master_link_status") not in (None, "up"):
+            issues_err.append(f"replication link {m.get('master_link_status')}")
+        if m.get("master_sync_in_progress"):
+            issues_warn.append("full sync in progress")
+        if m.get("loading"):
+            issues_warn.append("loading dataset")
+        if m.get("mem_pct") is not None:
+            if m["mem_pct"] >= 95:
+                issues_err.append(f"memory {m['mem_pct']}% of maxmemory")
+            elif m["mem_pct"] >= 85:
+                issues_warn.append(f"memory {m['mem_pct']}% of maxmemory")
+        if m.get("frag_ratio") and m["frag_ratio"] > 1.5 and m.get("used_memory", 0) > 64 * 1024 * 1024:
+            issues_warn.append(f"fragmentation ratio {m['frag_ratio']}")
+        if m.get("rdb_last_bgsave_status") == "err":
+            issues_err.append("last RDB save failed")
+        if m.get("aof_enabled") and m.get("aof_last_write_status") == "err":
+            issues_err.append("last AOF write failed")
+        if node.get("repl_lag_bytes", 0) > 10 * 1024 * 1024:
+            issues_warn.append(f"replica {node['repl_lag_bytes'] // 1024} KiB behind")
+        if m.get("maxclients") and m["clients"] >= 0.9 * m["maxclients"]:
+            issues_warn.append("client connections near maxclients")
+    if issues_err:
+        return "error", issues_err + issues_warn
+    if issues_warn:
+        return "warn", issues_warn
+    return "ok", []
+
+
+# ------------------------------------------------------------------ monitor
+HISTORY_FIELDS = ("ops", "used_memory", "clients", "in_kbps", "out_kbps", "cpu_pct", "hit_rate", "keys")
+
+
+class ClusterMonitor:
+    def __init__(self, cfg: ConnConfig):
+        self.cfg = cfg
+        self.clients: dict[str, aioredis.Redis] = {}
+        self.state: dict = {"status": "pending", "nodes": [], "error": None}
+        self.prev_metrics: dict[str, dict] = {}
+        self.history: dict[str, deque] = {}
+        self.cluster_history: deque = deque(maxlen=settings.HISTORY_POINTS)
+        self.lock = asyncio.Lock()
+        self.events: deque = deque(maxlen=100)  # role changes, node up/down
+        self._last_roles: dict[str, str] = {}
+        self._last_reach: dict[str, bool] = {}
+
+    # -- connections
+    def client(self, host: str, port: int) -> aioredis.Redis:
+        key = f"{host}:{port}"
+        c = self.clients.get(key)
+        if c is None:
+            c = aioredis.Redis(host=host, port=port, **self.cfg.client_kwargs())
+            self.clients[key] = c
+        return c
+
+    async def close(self):
+        for c in self.clients.values():
+            try:
+                await c.aclose()
+            except Exception:
+                pass
+        self.clients.clear()
+        self.cfg.cleanup()
+
+    def _candidates(self) -> list[tuple[str, int]]:
+        seen, out = set(), []
+        prefer = [(n["addr_host"], n["addr_port"]) for n in self.state.get("nodes", []) if n.get("reachable")]
+        for hp in prefer + [self.cfg.map_addr(self.cfg.seed_host, self.cfg.seed_port)] + [
+            self.cfg.map_addr(h, p) for h, p in self.cfg.known_nodes
+        ]:
+            if hp not in seen:
+                seen.add(hp)
+                out.append(hp)
+        return out
+
+    async def _topology(self) -> tuple[list[dict], dict, str]:
+        errors = []
+        for host, port in self._candidates():
+            try:
+                c = self.client(host, port)
+                raw = await c.execute_command("CLUSTER", "NODES")
+                cinfo = await c.execute_command("CLUSTER", "INFO")
+                if isinstance(cinfo, str):
+                    cinfo = dict(l.split(":", 1) for l in cinfo.strip().splitlines() if ":" in l)
+                return parse_cluster_nodes(raw), cinfo, f"{host}:{port}"
+            except RedisError as e:
+                msg = str(e)
+                if "cluster support disabled" in msg.lower():
+                    raise RuntimeError(f"{host}:{port} is not running in cluster mode") from e
+                errors.append(f"{host}:{port}: {msg}")
+            except (OSError, asyncio.TimeoutError) as e:
+                errors.append(f"{host}:{port}: {e or type(e).__name__}")
+        raise RuntimeError("No reachable node. " + "; ".join(errors[:4]))
+
+    async def _node_info(self, n: dict, now: float) -> None:
+        try:
+            c = self.client(n["addr_host"], n["addr_port"])
+            info = await asyncio.wait_for(c.info("everything"), settings.REDIS_TIMEOUT + 1)
+            prev = self.prev_metrics.get(n["id"])
+            m = summarize_info(info, prev, now)
+            self.prev_metrics[n["id"]] = m
+            n["metrics"] = {k: v for k, v in m.items() if not k.startswith("_")}
+            n["reachable"] = True
+        except Exception as e:  # noqa: BLE001
+            n["reachable"] = False
+            n["error"] = str(e) or type(e).__name__
+            n["metrics"] = None
+
+    async def refresh(self) -> dict:
+        async with self.lock:
+            now = time.time()
+            try:
+                nodes, cinfo, via = await self._topology()
+            except Exception as e:  # noqa: BLE001
+                self.state = {**self.state, "status": "error", "error": str(e), "updated": now,
+                              "health": "error", "issues": [str(e)]}
+                for n in self.state.get("nodes", []):
+                    n["reachable"] = False
+                return self.state
+
+            for n in nodes:
+                n["addr_host"], n["addr_port"] = self.cfg.map_addr(n["host"], n["port"])
+                n["addr"] = f"{n['host']}:{n['port']}"
+            live = [n for n in nodes if not n["handshake"] and n["port"]]
+            await asyncio.gather(*(self._node_info(n, now) for n in live))
+            for n in nodes:
+                n.setdefault("reachable", False)
+
+            by_id = {n["id"]: n for n in nodes}
+            first_poll = not self._last_roles
+            for n in nodes:
+                n["replica_ids"] = [r["id"] for r in nodes if r["master_id"] == n["id"]]
+                n["repl_lag_bytes"] = 0
+                if n["role"] == "replica" and n.get("metrics"):
+                    master = by_id.get(n["master_id"])
+                    if master and master.get("metrics"):
+                        n["repl_lag_bytes"] = max(
+                            0, master["metrics"]["master_repl_offset"] - n["metrics"]["slave_repl_offset"])
+                n["health"], n["issues"] = node_health(n)
+                self._track_events(n, now, first_poll)
+
+            # Drop clients for nodes that left the cluster
+            keep = {f"{n['addr_host']}:{n['addr_port']}" for n in nodes}
+            for k in list(self.clients):
+                if k not in keep and k != f"{self.cfg.seed_host}:{self.cfg.seed_port}":
+                    c = self.clients.pop(k)
+                    asyncio.create_task(c.aclose())
+
+            self.state = self._build_state(nodes, cinfo, via, now)
+            self._append_history(nodes, now)
+            return self.state
+
+    def _track_events(self, n: dict, now: float, first_poll: bool):
+        nid, role, reach = n["id"], n["role"], n.get("reachable", False)
+        if nid in self._last_roles and self._last_roles[nid] != role:
+            self.events.appendleft({"ts": now, "node": n["addr"], "msg": f"role changed {self._last_roles[nid]} → {role}"})
+        if nid in self._last_reach and self._last_reach[nid] != reach:
+            self.events.appendleft({"ts": now, "node": n["addr"], "msg": "node reachable again" if reach else "node unreachable"})
+        if nid not in self._last_roles and not first_poll:
+            self.events.appendleft({"ts": now, "node": n["addr"], "msg": f"node joined as {role}"})
+        self._last_roles[nid], self._last_reach[nid] = role, reach
+
+    def _build_state(self, nodes, cinfo, via, now) -> dict:
+        masters = [n for n in nodes if n["role"] == "master" and n["slot_count"] > 0]
+        covered = sum(n["slot_count"] for n in masters if not n["failing"])
+        m_ok = [n["metrics"] for n in nodes if n.get("metrics")]
+        agg = {
+            "ops": sum(m["ops"] for m in m_ok),
+            "used_memory": sum(m["used_memory"] for m in m_ok),
+            "clients": sum(m["clients"] for m in m_ok),
+            "in_kbps": round(sum(m["in_kbps"] for m in m_ok), 2),
+            "out_kbps": round(sum(m["out_kbps"] for m in m_ok), 2),
+            "keys": sum(n["metrics"]["keys"] for n in masters if n.get("metrics")),
+            "expires": sum(n["metrics"]["expires"] for n in masters if n.get("metrics")),
+            "evicted_keys": sum(m["evicted_keys"] for m in m_ok),
+            "expired_keys": sum(m["expired_keys"] for m in m_ok),
+            "rejected_connections": sum(m["rejected_connections"] for m in m_ok),
+            "errors_total": sum(m["errors_total"] for m in m_ok),
+        }
+        hits = sum(m["keyspace_hits"] for m in m_ok)
+        misses = sum(m["keyspace_misses"] for m in m_ok)
+        agg["hit_rate"] = round(hits / (hits + misses) * 100, 2) if hits + misses else None
+        versions = sorted({m["version"] for m in m_ok if m.get("version")})
+
+        issues, health = [], "ok"
+        if cinfo.get("cluster_state") != "ok":
+            issues.append(f"cluster_state is {cinfo.get('cluster_state')}")
+            health = "error"
+        if covered < TOTAL_SLOTS:
+            issues.append(f"{TOTAL_SLOTS - covered} hash slots not covered by a healthy master")
+            health = "error"
+        for n in masters:
+            if not any(not by["failing"] for by in nodes if by["master_id"] == n["id"]):
+                issues.append(f"master {n['addr']} has no healthy replica")
+                health = "error" if health == "error" else "warn"
+        bad = [n for n in nodes if n["health"] != "ok"]
+        for n in bad:
+            issues.append(f"{n['addr']}: {', '.join(n['issues'])}")
+            if n["health"] == "error" and health != "error":
+                health = "warn" if n.get("role") == "replica" else "error"
+            elif health == "ok":
+                health = "warn"
+        if len(versions) > 1:
+            issues.append("mixed Redis versions: " + ", ".join(versions))
+            health = "warn" if health == "ok" else health
+
+        # Shard view: each master with its replicas
+        shards = []
+        for mnode in sorted([n for n in nodes if n["role"] == "master"],
+                            key=lambda n: (n["slots"][0][0] if n["slots"] else TOTAL_SLOTS, n["addr"])):
+            shards.append({"master": mnode["id"], "replicas": mnode["replica_ids"], "slots": mnode["slots"],
+                           "slot_count": mnode["slot_count"]})
+        orphans = [n["id"] for n in nodes if n["role"] == "replica" and n["master_id"] not in {s["master"] for s in shards}]
+
+        return {
+            "status": "ok", "error": None, "updated": now, "via": via,
+            "health": health, "issues": issues,
+            "cluster_info": cinfo,
+            "slots_covered": covered,
+            "node_count": len(nodes),
+            "master_count": len([n for n in nodes if n["role"] == "master"]),
+            "replica_count": len([n for n in nodes if n["role"] == "replica"]),
+            "reachable_count": len([n for n in nodes if n.get("reachable")]),
+            "versions": versions,
+            "totals": agg,
+            "nodes": nodes,
+            "shards": shards,
+            "orphan_replicas": orphans,
+            "events": list(self.events)[:30],
+        }
+
+    def _append_history(self, nodes, now):
+        for n in nodes:
+            m = n.get("metrics")
+            if not m:
+                continue
+            h = self.history.setdefault(n["id"], deque(maxlen=settings.HISTORY_POINTS))
+            h.append([round(now, 1)] + [m.get(f) for f in HISTORY_FIELDS])
+        t = self.state["totals"]
+        self.cluster_history.append([round(now, 1)] + [t.get(f) if f != "cpu_pct" else None for f in HISTORY_FIELDS])
+        live_ids = {n["id"] for n in nodes}
+        for nid in list(self.history):
+            if nid not in live_ids:
+                del self.history[nid]
+
+    def summary(self) -> dict:
+        s = self.state
+        return {
+            "id": self.cfg.cluster_id, "name": self.cfg.name,
+            "status": s.get("status"), "health": s.get("health", "pending"),
+            "error": s.get("error"), "issues": s.get("issues", [])[:5],
+            "updated": s.get("updated"),
+            "node_count": s.get("node_count", 0), "master_count": s.get("master_count", 0),
+            "replica_count": s.get("replica_count", 0), "reachable_count": s.get("reachable_count", 0),
+            "slots_covered": s.get("slots_covered", 0), "versions": s.get("versions", []),
+            "totals": s.get("totals", {}),
+            "cluster_state": (s.get("cluster_info") or {}).get("cluster_state"),
+            "tls": self.cfg.tls_enabled,
+        }
+
+    def find_node(self, node_id: str) -> dict | None:
+        return next((n for n in self.state.get("nodes", []) if n["id"] == node_id), None)
+
+    # -- actions
+    async def failover(self, node_id: str, mode: str = "") -> dict:
+        n = self.find_node(node_id)
+        if not n:
+            raise ValueError("Unknown node")
+        c = self.client(n["addr_host"], n["addr_port"])
+        info = await c.info("replication")
+        if info.get("role") != "slave":
+            raise ValueError(f"{n['addr']} is not a replica; failover must be run on a replica")
+        if not mode and info.get("master_link_status") != "up":
+            raise ValueError(f"{n['addr']} has no working link to its master "
+                             f"(master_link_status={info.get('master_link_status')}); "
+                             "a graceful failover needs the master. Use FORCE.")
+        args = ["CLUSTER", "FAILOVER"]
+        if mode:
+            if mode.upper() not in ("FORCE", "TAKEOVER"):
+                raise ValueError("mode must be '', 'force' or 'takeover'")
+            args.append(mode.upper())
+        await c.execute_command(*args)
+        # Wait for the promotion to happen (manual failover normally takes < 2s)
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            await asyncio.sleep(0.5)
+            try:
+                role = (await c.info("replication")).get("role")
+            except Exception:  # noqa: BLE001
+                continue
+            if role == "master":
+                asyncio.create_task(self.refresh())
+                return {"ok": True, "message": f"{n['addr']} promoted to master"}
+        asyncio.create_task(self.refresh())
+        return {"ok": False, "message": "Failover was requested but the node was not promoted within 15s. "
+                                        "Redis masters refuse to vote for a second failover of the same shard "
+                                        "within 2 × cluster-node-timeout, so if this shard just failed over, "
+                                        "wait and retry. If the master is down, use FORCE."}
+
+    async def node_details(self, node_id: str) -> dict:
+        n = self.find_node(node_id)
+        if not n:
+            raise ValueError("Unknown node")
+        c = self.client(n["addr_host"], n["addr_port"])
+        out = {"node": n}
+
+        async def safe(name, coro):
+            try:
+                out[name] = await asyncio.wait_for(coro, settings.REDIS_TIMEOUT + 1)
+            except Exception as e:  # noqa: BLE001
+                out[name] = {"error": str(e)}
+
+        await safe("info_raw", c.execute_command("INFO", "everything"))
+        await safe("slowlog", c.slowlog_get(50))
+        await safe("clients", c.client_list())
+        await safe("latency", c.execute_command("LATENCY", "LATEST"))
+        await safe("config", c.config_get("*"))
+        if isinstance(out.get("clients"), list):
+            out["client_count"] = len(out["clients"])
+            out["clients"] = out["clients"][:200]
+        if isinstance(out.get("info_raw"), dict):  # redis-py may parse INFO
+            out["info_raw"] = "\n".join(f"{k}:{v}" for k, v in out["info_raw"].items())
+        if isinstance(out.get("config"), dict):
+            secret = ("requirepass", "masterauth", "tls-key-file-pass", "tls-client-key-file-pass")
+            out["config"] = {k: ("********" if k in secret and v else v) for k, v in sorted(out["config"].items())}
+        return out
+
+    def history_payload(self, node_id: str | None = None) -> dict:
+        if node_id:
+            return {"fields": ["ts", *HISTORY_FIELDS], "rows": list(self.history.get(node_id, []))}
+        return {"fields": ["ts", *HISTORY_FIELDS], "rows": list(self.cluster_history),
+                "nodes": {nid: list(h) for nid, h in self.history.items()}}
+
+
+# ------------------------------------------------------------------ manager
+class MonitorManager:
+    def __init__(self):
+        self.monitors: dict[int, ClusterMonitor] = {}
+        self._task: asyncio.Task | None = None
+        self.on_topology = None  # callback(cluster_id, nodes) to persist discovered nodes
+        self._known: dict[int, set] = {}
+
+    def set(self, cfg: ConnConfig):
+        old = self.monitors.get(cfg.cluster_id)
+        mon = ClusterMonitor(cfg)
+        if old:  # keep history across config edits
+            mon.history, mon.cluster_history, mon.events = old.history, old.cluster_history, old.events
+            asyncio.get_event_loop().create_task(old.close())
+        self.monitors[cfg.cluster_id] = mon
+        asyncio.get_event_loop().create_task(self._refresh_one(mon))
+
+    async def remove(self, cluster_id: int):
+        mon = self.monitors.pop(cluster_id, None)
+        if mon:
+            await mon.close()
+
+    def get(self, cluster_id: int) -> ClusterMonitor | None:
+        return self.monitors.get(cluster_id)
+
+    async def _refresh_one(self, mon: ClusterMonitor):
+        try:
+            state = await asyncio.wait_for(mon.refresh(), settings.REDIS_TIMEOUT * 4 + 5)
+        except Exception as e:  # noqa: BLE001
+            log.warning("refresh of %s failed: %s", mon.cfg.name, e)
+            return
+        if state.get("status") == "ok" and self.on_topology:
+            addrs = {(n["host"], n["port"], n["id"]) for n in state["nodes"] if n["port"]}
+            if addrs != self._known.get(mon.cfg.cluster_id):
+                self._known[mon.cfg.cluster_id] = addrs
+                mon.cfg.known_nodes = [(h, p) for h, p, _ in addrs]
+                try:
+                    await asyncio.to_thread(self.on_topology, mon.cfg.cluster_id, list(addrs))
+                except Exception as e:  # noqa: BLE001
+                    log.warning("persisting topology failed: %s", e)
+
+    async def run(self):
+        while True:
+            start = time.time()
+            mons = list(self.monitors.values())
+            if mons:
+                await asyncio.gather(*(self._refresh_one(m) for m in mons))
+            await asyncio.sleep(max(0.2, settings.POLL_INTERVAL - (time.time() - start)))
+
+    def start(self):
+        self._task = asyncio.get_event_loop().create_task(self.run())
+
+    async def stop(self):
+        if self._task:
+            self._task.cancel()
+        for m in list(self.monitors.values()):
+            await m.close()
+
+
+async def probe(cfg: ConnConfig) -> dict:
+    """One-shot discovery used by 'Test connection' before saving a cluster."""
+    mon = ClusterMonitor(cfg)
+    try:
+        state = await mon.refresh()
+        if state["status"] != "ok":
+            raise RuntimeError(state["error"])
+        return {
+            "nodes": [{"addr": n["addr"], "role": n["role"], "reachable": n["reachable"],
+                       "slots": n["slot_count"], "version": (n.get("metrics") or {}).get("version"),
+                       "error": n.get("error")} for n in state["nodes"]],
+            "cluster_state": state["cluster_info"].get("cluster_state"),
+        }
+    finally:
+        await mon.close()
+
+
+manager = MonitorManager()

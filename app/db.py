@@ -1,0 +1,130 @@
+"""Database models and session handling (SQLite or PostgreSQL via SQLAlchemy)."""
+from datetime import datetime, timezone
+from contextlib import contextmanager
+
+from sqlalchemy import (
+    Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint,
+    create_engine, event,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
+
+from .config import settings
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    username: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(String(255))
+    role: Mapped[str] = mapped_column(String(16), default="viewer")  # admin|operator|viewer
+    theme: Mapped[str] = mapped_column(String(8), default="system")  # light|dark|system
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Bumped on password change / deactivation to invalidate existing sessions.
+    token_version: Mapped[int] = mapped_column(Integer, default=0)
+    must_change_password: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_login: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class Cluster(Base):
+    __tablename__ = "clusters"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(128), unique=True)
+    seed_host: Mapped[str] = mapped_column(String(255))
+    seed_port: Mapped[int] = mapped_column(Integer, default=6379)
+    username: Mapped[str | None] = mapped_column(String(128), nullable=True)  # Redis ACL user
+    password_enc: Mapped[str] = mapped_column(Text)
+    tls_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    tls_verify: Mapped[bool] = mapped_column(Boolean, default=True)
+    tls_ca_cert: Mapped[str | None] = mapped_column(Text, nullable=True)
+    tls_client_cert: Mapped[str | None] = mapped_column(Text, nullable=True)
+    tls_client_key_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Optional "announced_host:port = reachable_host:port" lines for NAT/Docker setups
+    address_map: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    nodes: Mapped[list["ClusterNode"]] = relationship(
+        back_populates="cluster", cascade="all, delete-orphan"
+    )
+
+
+class ClusterNode(Base):
+    """Nodes learned through discovery; used as fallback seeds if the seed node dies."""
+    __tablename__ = "cluster_nodes"
+    __table_args__ = (UniqueConstraint("cluster_id", "host", "port"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    cluster_id: Mapped[int] = mapped_column(ForeignKey("clusters.id", ondelete="CASCADE"))
+    node_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    host: Mapped[str] = mapped_column(String(255))
+    port: Mapped[int] = mapped_column(Integer)
+    last_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    cluster: Mapped[Cluster] = relationship(back_populates="nodes")
+
+
+class AuditLog(Base):
+    __tablename__ = "audit_log"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    username: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    action: Mapped[str] = mapped_column(String(64))
+    detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+_url = settings.database_url()
+_kwargs = {"pool_pre_ping": True}
+if _url.startswith("sqlite"):
+    _kwargs["connect_args"] = {"check_same_thread": False}
+engine = create_engine(_url, **_kwargs)
+
+if _url.startswith("sqlite"):
+    @event.listens_for(engine, "connect")
+    def _sqlite_pragmas(conn, _):
+        cur = conn.cursor()
+        cur.execute("PRAGMA journal_mode=WAL")
+        cur.execute("PRAGMA foreign_keys=ON")
+        cur.close()
+
+SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+
+
+def init_db() -> None:
+    Base.metadata.create_all(engine)
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+@contextmanager
+def db_session():
+    db = SessionLocal()
+    try:
+        yield db
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def audit(db, username: str | None, action: str, detail: str = "", ip: str | None = None):
+    db.add(AuditLog(username=username, action=action, detail=detail, ip=ip))
+    db.commit()
+
+
+def backend_name() -> str:
+    return engine.dialect.name
