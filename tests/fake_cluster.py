@@ -42,9 +42,11 @@ class FakeCluster:
             if n is myself:
                 flags.append("myself")
             flags.append("master" if n["role"] == "master" else "slave")
-            if n["fail"]:
+            if n["fail"] or n["id"] in myself.get("sees_failed", ()):
                 flags.append("fail")
             slots = f" {n['slots'][0]}-{n['slots'][1]}" if n["slots"] else ""
+            if n is myself and n.get("open_slots"):
+                slots += " " + " ".join(n["open_slots"])
             lines.append(f"{n['id']} {n['host']}:{n['port']}@16379 {','.join(flags)} "
                          f"{n['master_id'] or '-'} 0 0 1 connected{slots}")
         return "\n".join(lines) + "\n"

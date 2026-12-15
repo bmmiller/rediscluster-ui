@@ -288,3 +288,30 @@ def test_tls_client_kwargs(tmp_path):
     assert insecure["ssl_cert_reqs"] == "none" and insecure["ssl_check_hostname"] is False
     plain = ConnConfig(1, "t", "h", 6379, "pw").client_kwargs()
     assert "ssl" not in plain
+
+
+# ---------------------------------------------------------------- views of every node
+def test_open_slots_are_reported(mon, fake):
+    fake.nodes[0]["open_slots"] = [f"[6261-<-{fake.nodes[1]['id']}]"]
+    fake.nodes[1]["open_slots"] = [f"[100->-{fake.nodes[2]['id']}]"]
+    st = run(mon.refresh())
+    text = " | ".join(st["issues"])
+    assert "slot 6261 is stuck importing from 10.0.0.12:6379 on 10.0.0.11:6379" in text
+    assert "slot 100 is stuck migrating to 10.0.0.13:6379 on 10.0.0.12:6379" in text
+    assert "redis-cli --cluster fix" in text and st["health"] == "warn"
+
+
+def test_disagreeing_views_reported_the_same_whichever_node_answers(mon, fake):
+    fake.nodes[4]["sees_failed"] = {fake.nodes[1]["id"]}  # one replica thinks a master failed
+    first = run(mon.refresh())
+    assert any("10.0.0.15:6379 sees 10.0.0.12:6379 as failed" in i for i in first["issues"])
+    healths = {run(mon.refresh())["health"] for _ in range(6)}
+    assert len(healths) == 1  # no flipping between polls
+
+
+def test_topology_keeps_asking_the_same_node(mon, fake):
+    vias = {run(mon.refresh())["via"] for _ in range(5)}
+    assert vias == {"10.0.0.11:6379"}
+    fake.nodes[0]["down"] = True
+    vias = [run(mon.refresh())["via"] for _ in range(4)]
+    assert len(set(vias)) == 1 and vias[0] != "10.0.0.11:6379"

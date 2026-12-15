@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import os
+import re
 import tempfile
 import time
 from collections import deque
@@ -231,6 +232,50 @@ def summarize_info(info: dict, prev: dict | None, now: float) -> dict:
     return m
 
 
+OPEN_SLOT_RE = re.compile(r"^\[(\d+)-([<>])-([0-9A-Za-z]+)\]$")
+
+
+def view_issues(nodes: list[dict]) -> list[str]:
+    """Problems only visible by asking every node: open slots and disagreeing views.
+
+    A slot left importing/migrating by an interrupted resharding shows only in the owning
+    node's own CLUSTER NODES line. And nodes that disagree about who owns slots, or who has
+    failed, make the cluster look healthy or not depending on which node is asked."""
+    by_id = {n["id"]: n for n in nodes}
+    addr = lambda nid: by_id[nid]["addr"] if nid in by_id else nid[:8]  # noqa: E731
+    out = []
+    views = {n["id"]: n["_view"] for n in nodes if n.get("_view")}
+    for nid, view in views.items():
+        me = next((v for v in view if v["myself"]), None)
+        for tok in (me or {}).get("migrating", []):
+            m = OPEN_SLOT_RE.match(tok)
+            if not m:
+                continue
+            slot, way, other = m.groups()
+            out.append(f"slot {slot} is stuck {'importing from' if way == '<' else 'migrating to'} {addr(other)} "
+                       f"on {addr(nid)} (an interrupted slot migration: run redis-cli --cluster fix)")
+
+    def owners(view):
+        return {(a, b): v["id"] for v in view if v["role"] == "master" for a, b in v["slots"]}
+
+    def failed(view):
+        return {v["id"] for v in view if v["failing"]}
+
+    if len(views) > 1:
+        ref_id = min(views, key=lambda i: by_id[i]["addr"])
+        ref = views[ref_id]
+        for nid, view in views.items():
+            if nid == ref_id:
+                continue
+            if owners(view) != owners(ref):
+                out.append(f"{addr(nid)} and {addr(ref_id)} disagree about which master owns which slots")
+            for f in failed(view) - failed(ref):
+                out.append(f"{addr(nid)} sees {addr(f)} as failed, {addr(ref_id)} does not")
+            for f in failed(ref) - failed(view):
+                out.append(f"{addr(ref_id)} sees {addr(f)} as failed, {addr(nid)} does not")
+    return list(dict.fromkeys(out))
+
+
 def node_health(node: dict) -> tuple[str, list[str]]:
     """Return ('ok'|'warn'|'error', reasons)."""
     issues_err, issues_warn = [], []
@@ -289,6 +334,7 @@ class ClusterMonitor:
         self.events: deque = deque(maxlen=100)  # role changes, node up/down
         self._last_roles: dict[str, str] = {}
         self._last_reach: dict[str, bool] = {}
+        self._via_hp: tuple[str, int] = (cfg.seed_host, cfg.seed_port)
 
     # -- connections
     def client(self, host: str, port: int) -> aioredis.Redis:
@@ -323,7 +369,12 @@ class ClusterMonitor:
 
     def _candidates(self) -> list[tuple[str, int]]:
         seen, out = set(), []
-        prefer = [(n["addr_host"], n["addr_port"]) for n in self.state.get("nodes", []) if n.get("reachable")]
+        # Keep asking the node that answered last time, so the cluster layout doesn't switch
+        # between nodes' views on every poll; then the others, in a fixed order.
+        via = self.state.get("via")
+        last = [tuple(self.state["via_hp"])] if via and self.state.get("via_hp") else []
+        prefer = last + sorted((n["addr_host"], n["addr_port"]) for n in self.state.get("nodes", [])
+                               if n.get("reachable"))
         for hp in prefer + [self.cfg.map_addr(self.cfg.seed_host, self.cfg.seed_port)] + [
             self.cfg.map_addr(h, p) for h, p in self.cfg.known_nodes
         ]:
@@ -341,6 +392,7 @@ class ClusterMonitor:
                 cinfo = await c.execute_command("CLUSTER", "INFO")
                 if isinstance(cinfo, str):
                     cinfo = dict(l.split(":", 1) for l in cinfo.strip().splitlines() if ":" in l)
+                self._via_hp = (host, port)
                 return parse_cluster_nodes(raw), cinfo, f"{host}:{port}"
             except RedisError as e:
                 msg = str(e)
@@ -355,6 +407,11 @@ class ClusterMonitor:
         try:
             c = self.client(n["addr_host"], n["addr_port"])
             info = await asyncio.wait_for(c.info("everything"), settings.REDIS_TIMEOUT + 1)
+            try:  # this node's own view of the cluster, compared with the others' below
+                n["_view"] = parse_cluster_nodes(await asyncio.wait_for(
+                    c.execute_command("CLUSTER", "NODES"), settings.REDIS_TIMEOUT + 1))
+            except Exception:  # noqa: BLE001
+                n["_view"] = None
             prev = self.prev_metrics.get(n["id"])
             m = summarize_info(info, prev, now)
             self.prev_metrics[n["id"]] = m
@@ -405,7 +462,11 @@ class ClusterMonitor:
                     if k not in keep and k != f"{self.cfg.seed_host}:{self.cfg.seed_port}":
                         asyncio.create_task(pool.pop(k).aclose())
 
-            self.state = self._build_state(nodes, cinfo, via, now)
+            consistency = view_issues(nodes)
+            for n in nodes:
+                n.pop("_view", None)
+            self.state = self._build_state(nodes, cinfo, via, now, consistency)
+            self.state["via_hp"] = list(self._via_hp)
             self._append_history(nodes, now)
             return self.state
 
@@ -419,7 +480,7 @@ class ClusterMonitor:
             self.events.appendleft({"ts": now, "node": n["addr"], "msg": f"node joined as {role}"})
         self._last_roles[nid], self._last_reach[nid] = role, reach
 
-    def _build_state(self, nodes, cinfo, via, now) -> dict:
+    def _build_state(self, nodes, cinfo, via, now, consistency: list[str] | None = None) -> dict:
         masters = [n for n in nodes if n["role"] == "master" and n["slot_count"] > 0]
         covered = sum(n["slot_count"] for n in masters if not n["failing"])
         m_ok = [n["metrics"] for n in nodes if n.get("metrics")]
@@ -461,6 +522,9 @@ class ClusterMonitor:
                 health = "warn"
         if len(versions) > 1:
             issues.append("mixed Redis versions: " + ", ".join(versions))
+            health = "warn" if health == "ok" else health
+        if consistency:
+            issues.extend(consistency)
             health = "warn" if health == "ok" else health
 
         # Shard view: each master with its replicas
