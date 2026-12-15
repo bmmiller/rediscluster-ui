@@ -4,6 +4,25 @@ All notable changes to this project are listed here. This file is generated
 from the git history by `scripts/changelog.py`; do not edit it by hand.
 Versions follow calendar versioning: `vYYYY.MM.N`.
 
+## v2026.12.2 — 2026-12-15
+
+### Other
+
+- Release workflow: fill in an existing release instead of failing ([`a518bac`](https://github.com/bmmiller/rediscluster-ui/commit/a518bac7c363236fefb9703b58263b65628cd50d75d9ea8f65c604b25fd36be9))
+- Run as PUID/PGID and take ownership of the data folder ([`3dc4b22`](https://github.com/bmmiller/rediscluster-ui/commit/3dc4b22813372c39d1f0f3479a48faf08dce0dca9444da0681882dd7ea77797d))
+  - PUID/PGID in both Compose files, .env.example and README
+  - CI smoke-tests the image with a root-owned bind mount
+  - .gitattributes keeps shell scripts and the Dockerfile LF
+- Automate releases; add ADMIN_PASSWORD_RESET ([`13cd1b9`](https://github.com/bmmiller/rediscluster-ui/commit/13cd1b963b6798cd68eb2928fcf6e780271a8526a99f0cc0fac4362564fe3723))
+  - Releasing needs no script or version bump: the version comes from the release tag and is built into the image (APP_VERSION build argument). Source checkouts report "dev".
+  - Release workflow: also runs from Actions > Run workflow, picking the next vYYYY.MM.N itself; builds and checks the versioned image; creates or fills in the GitHub Release; commits the regenerated CHANGELOG.md to main through the API (signed by GitHub).
+  - Compose files run the latest image unless RCM_VERSION pins a release.
+  - changelog.py: --next-tag; --release no longer edits files.
+  - ADMIN_PASSWORD_RESET=true resets ADMIN_USERNAME's password from ADMIN_PASSWORD at startup (creating or re-enabling that admin).
+  - Startup log explains when ADMIN_USERNAME/ADMIN_PASSWORD are ignored because users exist, and warns about quotes or spaces in the password.
+
+**Full diff:** [v2026.12.1...v2026.12.2](https://github.com/bmmiller/rediscluster-ui/compare/v2026.12.1...v2026.12.2)
+
 ## v2026.12.1 — 2026-12-15
 
 ### Added
