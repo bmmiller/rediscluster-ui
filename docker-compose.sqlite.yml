@@ -8,7 +8,7 @@ name: redis-cluster-manager-sqlite
 
 services:
   webui:
-    image: ghcr.io/bmmiller/rediscluster-ui:${RCM_VERSION:-2026.12.1}
+    image: ghcr.io/bmmiller/rediscluster-ui:${RCM_VERSION:-latest}
     restart: unless-stopped
     environment:
       DB_BACKEND: sqlite
@@ -17,6 +17,7 @@ services:
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ADMIN_PASSWORD_RESET: ${ADMIN_PASSWORD_RESET:-false}
       # User and group the app runs as; owner of the data folder (see .env.example).
       PUID: ${PUID:-10001}
       PGID: ${PGID:-10001}

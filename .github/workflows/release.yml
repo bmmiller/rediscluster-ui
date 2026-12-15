@@ -1,27 +1,40 @@
 name: Release
 
-# Runs when a version tag (vYYYY.MM.N) is pushed:
-#   1. checks the tag matches the version in the code, runs the tests
-#   2. builds and pushes ghcr.io/<owner>/<repo>:<version> and :latest (amd64 + arm64)
-#   3. creates the GitHub Release with notes generated from the git history
+# Nothing to prepare by hand: no version to bump, no script to run. Start a release
+# in any of these ways:
+#   - Actions > Release > Run workflow: picks the next version (vYYYY.MM.N) itself,
+#     or uses the one you type in.
+#   - Releases > Draft a new release on GitHub, with a new tag such as v2026.12.2.
+#   - Push a tag:  git tag v2026.12.2 && git push origin v2026.12.2
+# The workflow then:
+#   1. runs the dependency audit and the tests
+#   2. builds and pushes ghcr.io/<owner>/<repo>:<version> and :latest (amd64 + arm64),
+#      with the version taken from the tag
+#   3. creates the GitHub Release (or fills in the one you published) with notes
+#      generated from the git history
+#   4. regenerates CHANGELOG.md and commits it to main (a GitHub-signed commit)
 
 on:
   push:
     tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version tag, e.g. v2026.12.2. Leave empty for the next one."
+        required: false
+        default: ""
 
 permissions:
-  contents: write   # create the GitHub Release
+  contents: write   # create the tag, the GitHub Release and the CHANGELOG.md commit
   packages: write   # push to GHCR
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 jobs:
   release:
     runs-on: ubuntu-latest
-    env:
-      TAG: ${{ github.ref_name }}
     steps:
       # actions/checkout always creates a SHA-1 repository and cannot fetch from
       # this SHA-256 repository, so check out with git directly.
@@ -46,25 +59,37 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements-dev.txt
 
-      - name: Check tag matches code version
+      - name: Choose the version
+        env:
+          REQUESTED: ${{ inputs.version }}
         run: |
-          VERSION=$(python -c "import app; print(app.__version__)")
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          if [ "v$VERSION" != "$TAG" ]; then
-            echo "::error::Tag $TAG does not match app version $VERSION. Run: python scripts/changelog.py --release $TAG"
+          set -eu
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            TAG="${REQUESTED:-$(python scripts/changelog.py --next-tag)}"
+            case "$TAG" in v*) ;; *) TAG="v$TAG" ;; esac
+            if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+              echo "::error::$TAG already exists. Leave the version empty to use the next one."
+              exit 1
+            fi
+            # Tag locally so the release notes can be generated; the GitHub Release
+            # below creates the tag on GitHub at this commit.
+            git tag "$TAG"
+          fi
+          if ! echo "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::$TAG is not a version tag like v2026.12.2"
             exit 1
           fi
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
+          echo "Releasing $TAG" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Audit dependencies for known CVEs
         run: pip-audit -r requirements.txt --desc on
 
       - name: Run tests (SQLite)
         run: pytest
-
-      - name: Check CHANGELOG.md is current
-        run: |
-          python scripts/changelog.py --check || \
-            echo "::warning::CHANGELOG.md at $TAG differs from the generated changelog (run scripts/changelog.py --release before tagging)."
 
       - name: Generate release notes
         run: |
@@ -79,7 +104,7 @@ jobs:
           docker pull $IMAGE:$VERSION
           \`\`\`
 
-          The Compose files in this release use \`$IMAGE:$VERSION\` by default.
+          The Compose files run \`$IMAGE:latest\` by default. Set \`RCM_VERSION=$VERSION\` to pin this release.
           EOF
           cat "$RUNNER_TEMP/notes.md" >> "$GITHUB_STEP_SUMMARY"
 
@@ -99,6 +124,8 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
+          build-args: |
+            VERSION=${{ env.VERSION }}
           tags: |
             ${{ env.IMAGE }}:${{ env.VERSION }}
             ${{ env.IMAGE }}:latest
@@ -107,6 +134,12 @@ jobs:
             org.opencontainers.image.version=${{ env.VERSION }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Check the image reports the version
+        run: |
+          GOT=$(docker run --rm --entrypoint python "$IMAGE:$VERSION" -c "import app; print(app.__version__)")
+          echo "Image reports version $GOT"
+          test "$GOT" = "$VERSION"
 
       - name: Create GitHub Release
         env:
@@ -118,6 +151,33 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
             echo "Updated the notes of the existing $TAG release."
-          else
+          elif [ "$GITHUB_EVENT_NAME" = "push" ]; then
             gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          else
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
           fi
+
+      # CHANGELOG.md on main is kept up to date here, through the GitHub API so the commit
+      # is signed by GitHub (verified). Commits made with the workflow token don't start
+      # other workflows. A failure here doesn't undo the release.
+      - name: Update CHANGELOG.md on main
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -eu
+          git worktree add -q --detach "$RUNNER_TEMP/main" "origin/$BRANCH"
+          python "$RUNNER_TEMP/main/scripts/changelog.py"
+          cd "$RUNNER_TEMP/main"
+          if git diff --quiet -- CHANGELOG.md; then
+            echo "CHANGELOG.md is already up to date."
+            exit 0
+          fi
+          SHA=$(gh api "repos/$GITHUB_REPOSITORY/contents/CHANGELOG.md?ref=$BRANCH" --jq .sha)
+          base64 -w0 CHANGELOG.md > "$RUNNER_TEMP/changelog.b64"
+          COMMIT=$(gh api -X PUT "repos/$GITHUB_REPOSITORY/contents/CHANGELOG.md" \
+            -f message="chore(release): release $TAG changelog" \
+            -f branch="$BRANCH" -f sha="$SHA" -F content=@"$RUNNER_TEMP/changelog.b64" \
+            --jq .commit.sha)
+          echo "Committed CHANGELOG.md to $BRANCH: $COMMIT" | tee -a "$GITHUB_STEP_SUMMARY"

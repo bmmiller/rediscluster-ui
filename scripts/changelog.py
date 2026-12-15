@@ -7,12 +7,15 @@ the subject decides ("Add" -> Added, "Fix" -> Fixed, ...). Bullet lines in
 a commit body ("- ...") are kept as sub-items. Merge commits and
 "Release vX" commits are left out.
 
+The release workflow runs this script; you don't need to. Releasing needs no
+version bump in any file: the version comes from the release tag.
+
 Usage:
   python scripts/changelog.py                     # rewrite CHANGELOG.md
   python scripts/changelog.py --release v2026.12.2
-        # set the version to 2026.12.2 in app/__init__.py and Dockerfile, and
         # write CHANGELOG.md with the untagged commits under v2026.12.2
   python scripts/changelog.py --notes v2026.12.1  # print one release's notes (stdout)
+  python scripts/changelog.py --next-tag          # print the next tag, e.g. v2026.12.2
   python scripts/changelog.py --check             # exit 1 if CHANGELOG.md is stale
 """
 import argparse
@@ -214,34 +217,24 @@ def render_notes(tag: str, cwd: Path = ROOT) -> str:
     return body.rstrip("\n") + "\n\n" + compare_link(url, rel["prev"], tag)
 
 
-def set_version(version: str, root: Path = ROOT) -> None:
-    init = root / "app" / "__init__.py"
-    s = init.read_text(encoding="utf-8")
-    init.write_text(re.sub(r'__version__ = "[^"]*"', f'__version__ = "{version}"', s),
-                    encoding="utf-8", newline="\n")
-    dockerfile = root / "Dockerfile"
-    s = dockerfile.read_text(encoding="utf-8")
-    dockerfile.write_text(re.sub(r'(org\.opencontainers\.image\.version=)"[^"]*"', rf'\1"{version}"', s),
-                          encoding="utf-8", newline="\n")
-    # Compose files pin the released GHCR image: ...:${RCM_VERSION:-<version>}
-    for compose in sorted(root.glob("docker-compose*.yml")):
-        s = compose.read_text(encoding="utf-8")
-        new = re.sub(r"(\$\{RCM_VERSION:-)[^}]*(\})", rf"\g<1>{version}\g<2>", s)
-        if new != s:
-            compose.write_text(new, encoding="utf-8", newline="\n")
-
-
-def current_version(root: Path = ROOT) -> str:
-    m = re.search(r'__version__ = "([^"]+)"', (root / "app" / "__init__.py").read_text(encoding="utf-8"))
-    return m.group(1) if m else ""
+def next_tag(cwd: Path = ROOT, today: dt.date | None = None) -> str:
+    """The next calendar version: vYYYY.MM.N, N counting up within the month."""
+    today = today or dt.datetime.now(dt.timezone.utc).date()
+    n = 0
+    for t in release_tags(cwd):
+        y, m, k = (int(x) for x in TAG_RE.match(t).groups())
+        if (y, m) == (today.year, today.month):
+            n = max(n, k)
+    return f"v{today.year}.{today.month}.{n + 1}"
 
 
 # ------------------------------------------------------------------ CLI
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     g = p.add_mutually_exclusive_group()
-    g.add_argument("--release", metavar="TAG", help="prepare release TAG: bump version and write CHANGELOG.md")
+    g.add_argument("--release", metavar="TAG", help="write CHANGELOG.md with untagged commits under TAG")
     g.add_argument("--notes", metavar="TAG", help="print release notes for an existing TAG")
+    g.add_argument("--next-tag", action="store_true", help="print the next release tag (vYYYY.MM.N)")
     g.add_argument("--check", action="store_true", help="fail if CHANGELOG.md is not up to date")
     p.add_argument("--output", default=None, help="changelog path (default: CHANGELOG.md in the repo)")
     args = p.parse_args(argv)
@@ -251,12 +244,14 @@ def main(argv=None) -> int:
     if args.notes:
         sys.stdout.write(render_notes(args.notes, root))
         return 0
+    if args.next_tag:
+        print(next_tag(root))
+        return 0
     if args.release:
         if not TAG_RE.match(args.release):
             p.error("release tag must look like vYYYY.MM.N, e.g. v2026.12.2")
         if args.release in release_tags(root):
             p.error(f"{args.release} is already tagged")
-        set_version(args.release[1:], root)
     text = render_changelog(pending=args.release, cwd=root)
     out = Path(args.output)
     if args.check:
@@ -266,7 +261,7 @@ def main(argv=None) -> int:
             return 1
         return 0
     out.write_text(text, encoding="utf-8", newline="\n")
-    print(f"Wrote {out}" + (f" (version {args.release[1:]})" if args.release else ""))
+    print(f"Wrote {out}" + (f" (as {args.release})" if args.release else ""))
     return 0
 
 

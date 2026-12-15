@@ -65,7 +65,7 @@ cp .env.example .env
 docker compose up -d
 ```
 
-To run a different release, set `RCM_VERSION` in `.env` (for example `RCM_VERSION=2026.12.1`).
+The Compose files run the latest release. To pin one, set `RCM_VERSION` in `.env` (for example `RCM_VERSION=2026.12.1`).
 
 Open <http://localhost:8080> and sign in as `admin`.
 
@@ -138,8 +138,9 @@ All settings are environment variables. See [.env.example](.env.example).
 | `POSTGRES_HOST` / `POSTGRES_PORT` / `POSTGRES_DB` / `POSTGRES_USER` / `POSTGRES_PASSWORD` | `db` / `5432` / `rcm` / `rcm` / – | PostgreSQL connection settings. |
 | `SECRET_KEY` | random (warns) | Signs session tokens. **Set it and keep it stable.** |
 | `ENCRYPTION_KEY` | derived from `SECRET_KEY` | Encrypts stored Redis passwords and client keys. If you change it, stored cluster passwords must be re-entered. |
-| `RCM_VERSION` | this checkout's release | Image tag pulled by the Compose files. |
-| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | `admin` / random | First-run admin, created only while the users table is empty. |
+| `RCM_VERSION` | `latest` | Image tag pulled by the Compose files; set it to pin a release, e.g. `2026.12.1`. |
+| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | `admin` / random | First-run admin, created only while the users table is empty. Later changes are ignored (the log says so). A generated password is printed in the log. |
+| `ADMIN_PASSWORD_RESET` | `false` | Recovery: when `true`, every start sets `ADMIN_USERNAME`'s password to `ADMIN_PASSWORD`, creating or re-enabling that admin and signing out its sessions. Turn it off again afterwards. |
 | `PUID` / `PGID` | `10001` / `10001` | User and group the app runs as; the data folder is given to them at startup. Set them to the owner of a bind-mounted folder. |
 | `COOKIE_SECURE` | `false` | Force the `Secure` cookie flag. Not needed for the built-in HTTPS listener or a proxy that sends `X-Forwarded-Proto: https`: requests that arrive over HTTPS always get a `Secure` cookie. |
 | `HTTP_PORT` / `HTTPS_PORT` | `8080` / `8443` | Ports inside the container. HTTPS listens only once a certificate is installed. |
@@ -201,38 +202,30 @@ It covers:
 
 ## Versioning and releases
 
-Releases use calendar versions, `vYYYY.MM.N`: `v2026.12.1` is the first release of December 2026. The version is kept in `app/__init__.py`, the `Dockerfile` label and the image tag in the Compose files. It is reported by `/healthz` and `/api/me` and shown in the sidebar.
+Releases use calendar versions, `vYYYY.MM.N`: `v2026.12.1` is the first release of December 2026. No file holds the version. The release workflow takes it from the release tag and builds it into the image, which reports it through `/healthz` and `/api/me` and shows it in the sidebar. A source checkout reports `dev`.
 
-[CHANGELOG.md](CHANGELOG.md) is **generated from the git history** by `scripts/changelog.py`, so don't edit it by hand.
+**To release, do one of these. There's nothing to prepare, bump or run locally:**
 
-- Commits are grouped by release tag into sections: Added, Changed, Fixed, Removed, Security, Documentation, Tests and Maintenance.
+- **Actions › Release › Run workflow.** The next version is picked for you (for example `v2026.12.2`), or you can type one in.
+- **Releases › Draft a new release** on GitHub, with a new tag such as `v2026.12.2`, then **Publish**.
+- Push a tag: `git tag v2026.12.2 && git push origin v2026.12.2`.
+
+The [Release workflow](.github/workflows/release.yml) then:
+
+1. runs the dependency audit and the tests;
+2. builds `ghcr.io/bmmiller/rediscluster-ui:<version>` and `:latest` for amd64 and arm64, with the version from the tag, and pushes them;
+3. creates the GitHub Release, or fills in the one you published, with notes generated from the commits since the previous release;
+4. regenerates [CHANGELOG.md](CHANGELOG.md) and commits it to `main`. GitHub signs this commit, so it shows as verified. Pull before your next local commit.
+
+The Compose files run the `latest` image. Set `RCM_VERSION` (for example `2026.12.1`) to pin a release.
+
+CHANGELOG.md is **generated from the git history** by `scripts/changelog.py`, so don't edit it by hand:
+
+- Commits are grouped by release into sections: Added, Changed, Fixed, Removed, Security, Documentation, Tests and Maintenance.
 - Either a [Conventional Commits](https://www.conventionalcommits.org/) prefix (`feat:`, `fix:`, `docs:`, …) or the first word of the subject (`Add`, `Fix`, `Remove`, …) decides the section.
 - Bullet points in a commit body become sub-items, so a descriptive commit body produces a good changelog.
 
-To cut a release:
-
-```bash
-# 1. Set the version everywhere and generate CHANGELOG.md
-python scripts/changelog.py --release v2026.12.2
-# 2. Review, then commit and push
-git commit -am "Release v2026.12.2"
-git push
-# 3. Tag and push the tag
-git tag -a v2026.12.2 -m "v2026.12.2"
-git push origin v2026.12.2
-```
-
-Pushing the tag runs the [Release workflow](.github/workflows/release.yml). It:
-
-1. checks that the tag matches the version in the code, and runs the tests;
-2. builds `ghcr.io/bmmiller/rediscluster-ui:<version>` and `:latest` for amd64 and arm64, and pushes them;
-3. creates the GitHub Release, with notes generated from the commits since the previous tag.
-
-Other commands:
-
-- `python scripts/changelog.py` regenerates CHANGELOG.md, with untagged commits under **Unreleased**.
-- `--notes vX` prints the release notes for one tag.
-- `--check` exits with an error if CHANGELOG.md is out of date.
+You never need to run the script yourself. To preview the next release's notes, look at the **Preview changelog** summary of any CI run.
 
 The [CI workflow](.github/workflows/ci.yml) runs the tests and a Docker build on every push to `main` and on every pull request.
 

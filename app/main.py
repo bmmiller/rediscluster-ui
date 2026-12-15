@@ -58,11 +58,43 @@ def persist_topology(cluster_id: int, addrs: list[tuple[str, int, str]]):
                 db.delete(n)
 
 
+def _env_password_hints(pw: str) -> None:
+    if pw != pw.strip():
+        log.warning("ADMIN_PASSWORD starts or ends with whitespace; it is used exactly as given.")
+    if len(pw) >= 2 and pw[0] == pw[-1] and pw[0] in "'\"":
+        log.warning("ADMIN_PASSWORD is wrapped in quotes, which are part of the password. In Portainer "
+                    "and docker run, give the value without quotes.")
+
+
 def bootstrap_admin():
     with db_session() as db:
         if db.scalar(select(User).limit(1)):
+            name, pw = settings.ADMIN_USERNAME, settings.ADMIN_PASSWORD
+            if settings.ADMIN_PASSWORD_RESET and pw:
+                _env_password_hints(pw)
+                u = db.scalar(select(User).where(User.username == name))
+                if u is None:
+                    u = User(username=name, role="admin")
+                    db.add(u)
+                u.password_hash = sec.hash_password(pw)
+                u.role, u.is_active, u.must_change_password = "admin", True, False
+                u.token_version = (u.token_version or 0) + 1
+                u.invite_token_hash = u.invite_expires = None
+                audit(db, None, "admin_password_reset", f"{name}: from ADMIN_PASSWORD_RESET at startup")
+                log.warning("=" * 70)
+                log.warning("ADMIN_PASSWORD_RESET: set the password of admin '%s' from ADMIN_PASSWORD.", name)
+                log.warning("Remove ADMIN_PASSWORD_RESET now, or it happens again at every start.")
+                log.warning("=" * 70)
+            elif settings.ADMIN_PASSWORD_RESET:
+                log.warning("ADMIN_PASSWORD_RESET is set but ADMIN_PASSWORD is empty: nothing changed.")
+            elif pw:
+                log.info("Users already exist, so ADMIN_USERNAME/ADMIN_PASSWORD were not used: they only "
+                         "create the first admin on an empty database. To reset that admin's password, "
+                         "start once with ADMIN_PASSWORD_RESET=true.")
             return
         pw = settings.ADMIN_PASSWORD
+        if pw:
+            _env_password_hints(pw)
         generated = not pw
         if generated:
             pw = secrets.token_urlsafe(18)

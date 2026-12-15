@@ -39,6 +39,9 @@ class Settings:
     # First-run admin account (only created when the users table is empty).
     ADMIN_USERNAME: str = os.getenv("ADMIN_USERNAME", "admin")
     ADMIN_PASSWORD: str = os.getenv("ADMIN_PASSWORD", "")
+    # Recovery: on startup, set ADMIN_USERNAME's password to ADMIN_PASSWORD (creating or
+    # re-enabling that admin) even though users exist. Remove it again afterwards.
+    ADMIN_PASSWORD_RESET: bool = _bool("ADMIN_PASSWORD_RESET", False)
 
     POLL_INTERVAL: float = float(os.getenv("POLL_INTERVAL", "2"))
     HISTORY_POINTS: int = int(os.getenv("HISTORY_POINTS", "300"))

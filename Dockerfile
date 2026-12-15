@@ -1,7 +1,9 @@
 FROM python:3.15-slim
 
+# Set by the release workflow from the release tag; "dev" for local builds.
+ARG VERSION=dev
 LABEL org.opencontainers.image.title="Redis Cluster Manager" \
-      org.opencontainers.image.version="2026.12.1" \
+      org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.source="https://github.com/bmmiller/rediscluster-ui"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -10,7 +12,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     SQLITE_PATH=/data/rcm.db \
     HOME=/srv \
     PUID=10001 \
-    PGID=10001
+    PGID=10001 \
+    APP_VERSION=${VERSION}
 
 WORKDIR /srv
 

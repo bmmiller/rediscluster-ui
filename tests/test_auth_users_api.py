@@ -1,4 +1,5 @@
 """API tests: login, sessions, CSRF, theme, passwords, user management, RBAC, audit."""
+from app import __version__
 from app.db import SessionLocal, User
 from app.security import COOKIE_NAME
 
@@ -69,7 +70,7 @@ def test_logout_clears_cookie(admin):
 
 def test_me_reports_sqlite_backend(admin):
     me = admin.get("/api/me").json()
-    assert me["db_backend"] == "sqlite" and me["version"] == "2026.12.1"
+    assert me["db_backend"] == "sqlite" and me["version"] == __version__
     assert me["role"] == "admin"
 
 
@@ -258,8 +259,52 @@ def test_spa_and_security_headers(client):
     assert client.get("/api/nope").status_code == 404
     assert client.get("/static/app.js").status_code == 200
     health = client.get("/healthz").json()
-    assert health["ok"] is True and health["version"] == "2026.12.1"
+    assert health["ok"] is True and health["version"] == __version__
 
 
 def test_api_responses_not_cached(admin):
     assert admin.get("/api/me").headers["cache-control"] == "no-store"
+
+
+def test_version_comes_from_app_version_env():
+    import subprocess
+    import sys
+    run = lambda env: subprocess.run([sys.executable, "-c", "import app; print(app.__version__)"],
+                                     capture_output=True, text=True, env=env).stdout.strip()
+    import os
+    base = {k: v for k, v in os.environ.items() if k != "APP_VERSION"}
+    assert run(base) == "dev"
+    assert run({**base, "APP_VERSION": "v2026.12.7"}) == "2026.12.7"
+
+
+def test_env_admin_ignored_once_users_exist(client, monkeypatch, caplog):
+    from app import main
+    monkeypatch.setattr(main.settings, "ADMIN_PASSWORD", "Another-Passw0rd!!")
+    with caplog.at_level("INFO", logger="rcm"):
+        main.bootstrap_admin()
+    assert "ADMIN_PASSWORD_RESET" in caplog.text
+    assert client.post("/api/auth/login", json={"username": "admin", "password": "Another-Passw0rd!!"}).status_code == 401
+    login(client)  # original password still works
+
+
+def test_admin_password_reset_from_env(admin, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import main
+    from .conftest import CSRF
+    me = admin.get("/api/me").json()
+    admin.patch(f"/api/users/{me['id']}", json={"username": "boss"})  # someone renamed it
+    monkeypatch.setattr(main.settings, "ADMIN_PASSWORD", "Recovered-Passw0rd!")
+    monkeypatch.setattr(main.settings, "ADMIN_PASSWORD_RESET", True)
+    main.bootstrap_admin()  # 'admin' no longer exists: it is created again
+    c = TestClient(main.app)
+    c.headers.update(CSRF)
+    login(c, "admin", "Recovered-Passw0rd!")
+    assert c.get("/api/me").json()["role"] == "admin"
+    assert admin.get("/api/me").status_code == 200  # boss untouched
+    # an existing, disabled admin is re-enabled and its sessions end
+    admin.patch(f"/api/users/{c.get('/api/me').json()['id']}", json={"is_active": False})
+    main.bootstrap_admin()
+    c2 = TestClient(main.app)
+    c2.headers.update(CSRF)
+    login(c2, "admin", "Recovered-Passw0rd!")
+    assert "admin_password_reset" in [a["action"] for a in admin.get("/api/audit").json()]

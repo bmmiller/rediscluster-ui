@@ -8,7 +8,8 @@
 #   docker compose --profile demo up -d
 #   then add a cluster with seed 172.28.0.11:6379 (plain) or 172.28.0.21:6379 (TLS).
 #
-# Image version: set RCM_VERSION in .env to run another release.
+# Image version: the latest release by default. Set RCM_VERSION in .env (e.g. 2026.12.1)
+# to pin a release.
 # Build from source instead: add  -f docker-compose.yml -f docker-compose.build.yml  and --build
 # Prefer SQLite? docker compose -f docker-compose.sqlite.yml up -d
 
@@ -57,7 +58,7 @@ services:
     networks: [backend]
 
   webui:
-    image: ghcr.io/bmmiller/rediscluster-ui:${RCM_VERSION:-2026.12.1}
+    image: ghcr.io/bmmiller/rediscluster-ui:${RCM_VERSION:-latest}
     restart: unless-stopped
     depends_on:
       db: { condition: service_healthy }
@@ -71,6 +72,7 @@ services:
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ADMIN_PASSWORD_RESET: ${ADMIN_PASSWORD_RESET:-false}
       # User and group the app runs as; owner of the data folder (see .env.example).
       PUID: ${PUID:-10001}
       PGID: ${PGID:-10001}
@@ -128,7 +130,7 @@ services:
 
   # Light synthetic traffic against both demo clusters so the charts move.
   demo-load:
-    image: ghcr.io/bmmiller/rediscluster-ui:${RCM_VERSION:-2026.12.1}
+    image: ghcr.io/bmmiller/rediscluster-ui:${RCM_VERSION:-latest}
     profiles: ["demo"]
     restart: unless-stopped
     depends_on:

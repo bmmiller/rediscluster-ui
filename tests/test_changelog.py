@@ -141,22 +141,28 @@ def test_pending_release_names_untagged_commits(repo):
     assert cl.render_changelog(pending="v2026.12.1", cwd=repo) == cl.render_changelog(cwd=repo)
 
 
-def test_set_and_read_version(repo):
-    cl.set_version("2026.12.2", repo)
-    assert cl.current_version(repo) == "2026.12.2"
-    assert 'image.version="2026.12.2"' in (repo / "Dockerfile").read_text(encoding="utf-8")
-    compose = (repo / "docker-compose.yml").read_text(encoding="utf-8")
-    assert "ghcr.io/acme/widget:${RCM_VERSION:-2026.12.2}" in compose and "redis:7.4-alpine" in compose
+def test_next_tag(repo):
+    import datetime as dt
+    dec = dt.date(2026, 12, 15)
+    commit(repo, "Add a")
+    assert cl.next_tag(repo, dec) == "v2026.12.1"
+    tag(repo, "v2026.11.4")
+    assert cl.next_tag(repo, dec) == "v2026.12.1"  # new month starts at 1
+    commit(repo, "Add b")
+    tag(repo, "v2026.12.1")
+    commit(repo, "Add c")
+    tag(repo, "v2026.12.10")
+    assert cl.next_tag(repo, dec) == "v2026.12.11"
+    assert cl.next_tag(repo, dt.date(2027, 1, 2)) == "v2027.1.1"
 
 
-def test_project_version_consistent_everywhere():
-    """app/__init__.py, the Dockerfile label and the Compose image tags must agree."""
-    v = cl.current_version(ROOT)
-    assert cl.TAG_RE.match("v" + v), v
-    assert f'org.opencontainers.image.version="{v}"' in (ROOT / "Dockerfile").read_text(encoding="utf-8")
+def test_no_version_to_bump_by_hand():
+    """Releases need no file edits: the version comes from the tag at build time."""
+    assert 'ARG VERSION=dev' in (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "APP_VERSION" in (ROOT / "app" / "__init__.py").read_text(encoding="utf-8")
     for name in ("docker-compose.yml", "docker-compose.sqlite.yml"):
         text = (ROOT / name).read_text(encoding="utf-8")
-        assert f"ghcr.io/bmmiller/rediscluster-ui:${{RCM_VERSION:-{v}}}" in text, name
+        assert "ghcr.io/bmmiller/rediscluster-ui:${RCM_VERSION:-latest}" in text, name
         assert "build: ." not in text, name
 
 
@@ -165,7 +171,6 @@ def test_cli_release_check_and_errors(repo, monkeypatch):
     commit(repo, "Add widgets")
     out = repo / "CHANGELOG.md"
     assert cl.main(["--release", "v2026.12.1", "--output", str(out)]) == 0
-    assert cl.current_version(repo) == "2026.12.1"
     assert "## v2026.12.1 — " in out.read_text(encoding="utf-8")
     with pytest.raises(SystemExit):
         cl.main(["--release", "2026.12.1"])  # missing v / bad format
