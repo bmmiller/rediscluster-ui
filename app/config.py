@@ -44,6 +44,12 @@ class Settings:
     HISTORY_POINTS: int = int(os.getenv("HISTORY_POINTS", "300"))
     REDIS_TIMEOUT: float = float(os.getenv("REDIS_TIMEOUT", "3"))
     MIN_PASSWORD_LENGTH: int = int(os.getenv("MIN_PASSWORD_LENGTH", "12"))
+    # CLI console: "operator" (default), "admin", or "off". Destructive commands always need admin.
+    CONSOLE_ROLE: str = os.getenv("CONSOLE_ROLE", "operator").strip().lower()
+    # Changing node configuration (CONFIG SET / REWRITE): "admin" (default), "operator", or "off".
+    CONFIG_EDIT_ROLE: str = os.getenv("CONFIG_EDIT_ROLE", "admin").strip().lower()
+    # Data explorer (reads key values): "viewer" (default), "operator", "admin", or "off".
+    EXPLORER_ROLE: str = os.getenv("EXPLORER_ROLE", "viewer").strip().lower()
 
     def database_url(self) -> str:
         if self.DATABASE_URL:

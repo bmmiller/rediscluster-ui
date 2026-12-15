@@ -1,14 +1,17 @@
 """FastAPI application: REST API, live event stream and static SPA."""
 import asyncio
+import hashlib
 import json
+import re
 import logging
 import secrets
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from functools import lru_cache
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -18,6 +21,7 @@ from . import __version__
 from . import security as sec
 from .config import settings
 from .db import AuditLog, Cluster, ClusterNode, User, audit, backend_name, db_session, get_db, init_db, utcnow
+from . import data_tools, mailer, node_config, webtls
 from .redis_monitor import ConnConfig, manager, parse_address_map, probe
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -85,6 +89,11 @@ async def lifespan(app: FastAPI):
             except Exception as e:  # noqa: BLE001
                 log.error("Cannot load cluster %s: %s", c.name, e)
     manager.start()
+    try:  # serve HTTPS with the certificate installed on the Certificates page, if any
+        with db_session() as db:
+            await webtls.apply(webtls.load(db))
+    except Exception as e:  # noqa: BLE001 - a bad certificate must not stop the app; HTTP still works
+        log.error("Could not enable HTTPS with the stored certificate: %s", e)
     log.info("Redis Cluster Manager %s started (database: %s)", __version__, backend_name())
     yield
     await manager.stop()
@@ -95,6 +104,16 @@ app = FastAPI(title="Redis Cluster Manager", version=__version__, lifespan=lifes
 
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
+    rt = webtls.runtime
+    if (rt.redirect_http and rt.https_running and request.url.scheme == "http"
+            and request.url.path != "/healthz" and request.method in ("GET", "HEAD")):
+        host = (request.url.hostname or "localhost")
+        host = f"[{host}]" if ":" in host else host
+        port = "" if rt.https_public_port == 443 else f":{rt.https_public_port}"
+        query = f"?{request.url.query}" if request.url.query else ""
+        return RedirectResponse(f"https://{host}{port}{request.url.path}{query}", status_code=308)
+    # No HSTS here: HTTP and HTTPS listen on different ports of the same host, and HSTS
+    # would make browsers try HTTPS on the HTTP port too. Set it on a reverse proxy if wanted.
     resp = await call_next(request)
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
     resp.headers.setdefault("X-Frame-Options", "DENY")
@@ -112,8 +131,16 @@ def client_ip(request: Request) -> str:
     return request.client.host if request.client else "?"
 
 
+def _aware(t: datetime | None) -> datetime | None:
+    return t.replace(tzinfo=timezone.utc) if t is not None and t.tzinfo is None else t  # SQLite drops tz
+
+
 def user_out(u: User) -> dict:
-    return {"id": u.id, "username": u.username, "role": u.role, "theme": u.theme,
+    pending = bool(u.invite_token_hash)
+    return {"id": u.id, "username": u.username, "role": u.role, "theme": u.theme, "email": u.email,
+            "invite_pending": pending,
+            "invite_expires": _aware(u.invite_expires).isoformat() if pending and u.invite_expires else None,
+            "invite_expired": bool(pending and u.invite_expires and _aware(u.invite_expires) < utcnow()),
             "is_active": u.is_active, "must_change_password": u.must_change_password,
             "created_at": u.created_at.isoformat() if u.created_at else None,
             "last_login": u.last_login.isoformat() if u.last_login else None}
@@ -142,7 +169,7 @@ def login(body: LoginIn, request: Request, response: Response, db: Session = Dep
     user.last_login = utcnow()
     db.commit()
     audit(db, user.username, "login", "", client_ip(request))
-    sec.set_session_cookie(response, sec.create_session_token(user))
+    sec.set_session_cookie(response, sec.create_session_token(user), request)
     return user_out(user)
 
 
@@ -154,11 +181,16 @@ def logout(response: Response):
 
 @app.get("/api/me")
 def me(user: User = Depends(sec.current_user)):
-    return {**user_out(user), "db_backend": backend_name(), "version": __version__}
+    def allowed(role: str) -> bool:
+        return role in sec.ROLES and sec.ROLES.index(user.role) >= sec.ROLES.index(role)
+    return {**user_out(user), "db_backend": backend_name(), "version": __version__,
+            "features": {"console": allowed(settings.CONSOLE_ROLE), "explorer": allowed(settings.EXPLORER_ROLE),
+                         "config_edit": allowed(settings.CONFIG_EDIT_ROLE)}}
 
 
 class MeUpdate(BaseModel):
     theme: str | None = Field(default=None, pattern="^(light|dark|system)$")
+    email: str | None = Field(default=None, max_length=254)  # "" clears it
 
 
 @app.patch("/api/me")
@@ -166,6 +198,9 @@ def update_me(body: MeUpdate, user: User = Depends(sec.current_user), db: Sessio
     u = db.get(User, user.id)
     if body.theme:
         u.theme = body.theme
+    if body.email is not None and (_clean_email(body.email) or None) != u.email:
+        u.email = _clean_email(body.email)
+        audit(db, u.username, "email_changed", u.email or "removed", None)
     db.commit()
     return user_out(u)
 
@@ -189,19 +224,26 @@ def change_password(body: PasswordChange, request: Request, response: Response,
     u.must_change_password = False
     db.commit()
     audit(db, u.username, "password_changed", "", client_ip(request))
-    sec.set_session_cookie(response, sec.create_session_token(u))
+    sec.set_session_cookie(response, sec.create_session_token(u), request)
     return {"ok": True}
 
 
 # ------------------------------------------------------------------ users (admin)
+EMAIL_RE = r"^[^@\s<>\"',;]+@[^@\s<>\"',;]+\.[^@\s<>\"',;]+$"
+
+
 class UserIn(BaseModel):
     username: str = Field(min_length=2, max_length=64, pattern=r"^[A-Za-z0-9_.@-]+$")
-    password: str = Field(max_length=256)
+    password: str = Field(default="", max_length=256)
     role: str = Field(default="viewer", pattern="^(viewer|operator|admin)$")
     must_change_password: bool = True
+    email: str | None = Field(default=None, max_length=254)
+    send_invite: bool = False  # email a link where the user sets their own password
 
 
 class UserUpdate(BaseModel):
+    username: str | None = Field(default=None, min_length=2, max_length=64, pattern=r"^[A-Za-z0-9_.@-]+$")
+    email: str | None = Field(default=None, max_length=254)  # "" clears it
     role: str | None = Field(default=None, pattern="^(viewer|operator|admin)$")
     is_active: bool | None = None
     password: str | None = Field(default=None, max_length=256)
@@ -214,16 +256,141 @@ def list_users(_: User = Depends(sec.require_role("admin")), db: Session = Depen
 
 
 @app.post("/api/users", status_code=201)
-def create_user(body: UserIn, request: Request, admin: User = Depends(sec.require_role("admin")),
+async def create_user(body: UserIn, request: Request, admin: User = Depends(sec.require_role("admin")),
                 db: Session = Depends(get_db)):
     if db.scalar(select(User).where(User.username == body.username)):
         raise HTTPException(409, "Username already exists")
-    sec.check_password_policy(body.password, body.username)
-    u = User(username=body.username, password_hash=sec.hash_password(body.password), role=body.role,
-             must_change_password=body.must_change_password)
+    email = _clean_email(body.email)
+    if body.send_invite:
+        if not email:
+            raise HTTPException(400, "Enter an email address to send the invitation to")
+        if not mailer.public_view(mailer.load(db))["configured"]:
+            raise HTTPException(400, "Email delivery is not set up yet (Administration > Email delivery)")
+        # No usable password until the invitation is accepted.
+        u = User(username=body.username, password_hash=sec.hash_password(secrets.token_urlsafe(32)),
+                 role=body.role, must_change_password=False, email=email)
+    else:
+        sec.check_password_policy(body.password, body.username)
+        u = User(username=body.username, password_hash=sec.hash_password(body.password), role=body.role,
+                 must_change_password=body.must_change_password, email=email)
     db.add(u)
     db.commit()
-    audit(db, admin.username, "user_created", f"{u.username} ({u.role})", client_ip(request))
+    if body.send_invite:
+        try:
+            await _send_invite(db, u, admin, request)
+        except mailer.MailError as e:
+            db.delete(u)
+            db.commit()
+            raise HTTPException(502, f"The user was not created because the invitation could not be sent: {e}")
+    audit(db, admin.username, "user_created", f"{u.username} ({u.role})" + (f", invited at {email}" if body.send_invite else ""),
+          client_ip(request))
+    return user_out(u)
+
+
+def _clean_email(email: str | None) -> str | None:
+    import re as _re
+    email = (email or "").strip()
+    if not email:
+        return None
+    if not _re.match(EMAIL_RE, email):
+        raise HTTPException(400, "Invalid email address")
+    return email
+
+
+def _is_reset(u: User) -> bool:
+    """A link for someone who has signed in before is a password reset, not an invitation."""
+    return u.last_login is not None
+
+
+def _invite_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+async def _send_invite(db, u: User, admin: User, request: Request) -> None:
+    cfg = mailer.load(db)
+    token = secrets.token_urlsafe(32)
+    hours = int(cfg.get("invite_hours") or 72)
+    u.invite_token_hash = _invite_hash(token)
+    u.invite_expires = utcnow() + timedelta(hours=hours)
+    db.commit()
+    base = cfg["base_url"] or str(request.base_url).rstrip("/")
+    link = f"{base}/#/invite/{token}"  # in the fragment: never sent to servers or proxies, or logged
+    if _is_reset(u):
+        subject, text, body = mailer.reset_message(u.username, admin.username, link, hours)
+    else:
+        subject, text, body = mailer.invite_message(u.username, admin.username, u.role, link, hours)
+    try:
+        await mailer.send(cfg, u.email, subject, text, body)
+    except mailer.MailError:
+        u.invite_token_hash = u.invite_expires = None
+        db.commit()
+        raise
+
+
+@app.post("/api/users/{user_id}/invite")
+async def resend_invite(user_id: int, request: Request, admin: User = Depends(sec.require_role("admin")),
+                        db: Session = Depends(get_db)):
+    """Send a (new) invitation link. Earlier links stop working. Also usable to let an existing
+    user set a new password."""
+    u = db.get(User, user_id)
+    if not u:
+        raise HTTPException(404, "User not found")
+    if not u.email:
+        raise HTTPException(400, "This user has no email address")
+    if not u.is_active:
+        raise HTTPException(400, "Enable the user first")
+    try:
+        await _send_invite(db, u, admin, request)
+    except mailer.MailError as e:
+        raise HTTPException(502, str(e))
+    audit(db, admin.username, "password_reset_sent" if _is_reset(u) else "user_invited", f"{u.username} at {u.email}",
+          client_ip(request))
+    return user_out(u)
+
+
+class InviteToken(BaseModel):
+    token: str = Field(min_length=20, max_length=128)
+
+
+class InviteAccept(InviteToken):
+    password: str = Field(max_length=256)
+
+
+def _invite_user(body: InviteToken, request: Request, db: Session) -> User:
+    if request.headers.get("x-requested-with") != "rcm":
+        raise HTTPException(403, "Missing CSRF header")
+    key = f"invite|{client_ip(request)}"
+    sec.throttle.check(key)
+    u = db.scalar(select(User).where(User.invite_token_hash == _invite_hash(body.token)))
+    if not u or not u.is_active:
+        sec.throttle.fail(key)
+        raise HTTPException(404, "This invitation link is not valid. It may have been used already or replaced "
+                                 "by a newer one; ask your administrator to send a new invitation.")
+    if not u.invite_expires or _aware(u.invite_expires) < utcnow():
+        raise HTTPException(410, "This invitation has expired. Ask your administrator to send a new one.")
+    return u
+
+
+@app.post("/api/invites/lookup")
+def invite_lookup(body: InviteToken, request: Request, db: Session = Depends(get_db)):
+    u = _invite_user(body, request, db)
+    return {"username": u.username, "role": u.role, "expires": _aware(u.invite_expires).isoformat(),
+            "reset": _is_reset(u)}
+
+
+@app.post("/api/invites/accept")
+def invite_accept(body: InviteAccept, request: Request, response: Response, db: Session = Depends(get_db)):
+    u = _invite_user(body, request, db)
+    sec.check_password_policy(body.password, u.username)
+    u.password_hash = sec.hash_password(body.password)
+    u.invite_token_hash = u.invite_expires = None
+    u.must_change_password = False
+    u.token_version += 1  # sign out any other sessions
+    u.last_login = utcnow()
+    db.commit()
+    sec.throttle.success(f"invite|{client_ip(request)}")
+    audit(db, u.username, "invite_accepted", "", client_ip(request))
+    sec.set_session_cookie(response, sec.create_session_token(u), request)
     return user_out(u)
 
 
@@ -238,6 +405,14 @@ def update_user(user_id: int, body: UserUpdate, request: Request,
     if not u:
         raise HTTPException(404, "User not found")
     changes = []
+    if body.username and body.username != u.username:
+        if db.scalar(select(User).where(User.username == body.username, User.id != u.id)):
+            raise HTTPException(409, "Username already exists")
+        changes.append(f"renamed {u.username}→{body.username}")
+        u.username = body.username
+    if body.email is not None and (_clean_email(body.email) or None) != u.email:
+        u.email = _clean_email(body.email)
+        changes.append(f"email {u.email or 'removed'}")
     demoting = (body.role and body.role != "admin") or body.is_active is False
     if u.role == "admin" and u.is_active and demoting and _active_admins(db) <= 1:
         raise HTTPException(400, "Cannot remove the last active admin")
@@ -470,6 +645,305 @@ async def failover(cluster_id: int, node_id: str, body: FailoverIn, request: Req
     return result
 
 
+# ------------------------------------------------------------------ CLI console and data explorer
+def _feature_role(setting: str, name: str):
+    """Dependency: the user must hold the role named by a CONSOLE_ROLE / EXPLORER_ROLE setting."""
+    def dep(user: User = Depends(sec.current_user)) -> User:
+        role = getattr(settings, setting)
+        if role == "off":
+            raise HTTPException(403, f"The {name} is disabled on this server")
+        if role not in sec.ROLES or sec.ROLES.index(user.role) < sec.ROLES.index(role):
+            raise HTTPException(403, f"The {name} requires the {role} role")
+        return user
+    return dep
+
+
+class ConsoleIn(BaseModel):
+    command: str = Field(min_length=1, max_length=64 * 1024)
+    target: str = Field(default="auto", max_length=64)
+    confirm: bool = False
+
+
+def _redis_error(e: Exception) -> HTTPException:
+    if isinstance(e, data_tools.CommandRefused):
+        return HTTPException(409 if e.needs_confirm else 400, str(e))
+    return HTTPException(502, f"Redis error: {e}")
+
+
+@app.post("/api/clusters/{cluster_id}/console")
+async def console(cluster_id: int, body: ConsoleIn, request: Request,
+                  user: User = Depends(_feature_role("CONSOLE_ROLE", "console")), db: Session = Depends(get_db)):
+    mon = _monitor(cluster_id)
+    try:
+        args = data_tools.parse_command(body.command)
+        result = await data_tools.run_cli(mon, body.command, body.target,
+                                          allow_dangerous=user.role == "admin", confirmed=body.confirm)
+    except (data_tools.CommandRefused, data_tools.RedisError, OSError) as e:
+        if isinstance(e, data_tools.CommandRefused) and not e.needs_confirm and "args" in locals():
+            audit(db, user.username, "console_refused", f"{mon.cfg.name}: {data_tools.audit_summary(args)}",
+                  client_ip(request))
+        raise _redis_error(e)
+    audit(db, user.username, "console" if result["kind"] == "ok" else "console_dangerous",
+          f"{mon.cfg.name} [{body.target}]: {data_tools.audit_summary(args)}", client_ip(request))
+    return result
+
+
+@app.get("/api/clusters/{cluster_id}/keys")
+async def explore_keys(cluster_id: int, pattern: str = "*", cursor: str | None = None, count: int = 100,
+                       type: str | None = None,  # noqa: A002 - query parameter name
+                       _: User = Depends(_feature_role("EXPLORER_ROLE", "data explorer"))):
+    mon = _monitor(cluster_id)
+    try:
+        return await data_tools.scan_keys(mon, pattern[:1024], cursor, count, type or None)
+    except (data_tools.CommandRefused, data_tools.RedisError, OSError) as e:
+        raise _redis_error(e)
+
+
+@app.get("/api/clusters/{cluster_id}/keys/{key_ref}")
+async def explore_key(cluster_id: int, key_ref: str, request: Request,
+                      user: User = Depends(_feature_role("EXPLORER_ROLE", "data explorer")),
+                      db: Session = Depends(get_db)):
+    mon = _monitor(cluster_id)
+    try:
+        out = await data_tools.get_key(mon, key_ref)
+    except (data_tools.CommandRefused, data_tools.RedisError, OSError) as e:
+        raise _redis_error(e)
+    audit(db, user.username, "key_viewed", f"{mon.cfg.name}: {out['key']['text'][:200]}", client_ip(request))
+    return out
+
+
+@app.delete("/api/clusters/{cluster_id}/keys/{key_ref}")
+async def explore_delete_key(cluster_id: int, key_ref: str, request: Request,
+                             user: User = Depends(sec.require_role("operator")), db: Session = Depends(get_db)):
+    mon = _monitor(cluster_id)
+    try:
+        deleted = await data_tools.delete_key(mon, key_ref)
+    except (data_tools.CommandRefused, data_tools.RedisError, OSError) as e:
+        raise _redis_error(e)
+    key = data_tools.decode_key(key_ref)
+    audit(db, user.username, "key_deleted", f"{mon.cfg.name}: {data_tools._bytes_to_text(key)[:200]}",
+          client_ip(request))
+    return {"deleted": deleted}
+
+
+# ------------------------------------------------------------------ email delivery (SMTP)
+class EmailSettingsIn(BaseModel):
+    enabled: bool = False
+    host: str = Field(default="", max_length=255)
+    port: int = Field(default=587, ge=1, le=65535)
+    security: str = Field(default="starttls", pattern="^(starttls|tls|none)$")
+    verify_tls: bool = True
+    username: str = Field(default="", max_length=255)
+    password: str | None = Field(default=None, max_length=1024)  # None keeps the stored one
+    from_address: str = Field(default="", max_length=254)
+    from_name: str = Field(default="Redis Cluster Manager", max_length=128)
+    base_url: str = Field(default="", max_length=512)
+    invite_hours: int = Field(default=72, ge=1, le=720)
+
+
+class EmailTestIn(BaseModel):
+    to: str = Field(min_length=3, max_length=254)
+
+
+@app.get("/api/admin/email")
+def email_settings_get(_: User = Depends(sec.require_role("admin")), db: Session = Depends(get_db)):
+    return mailer.public_view(mailer.load(db))
+
+
+@app.put("/api/admin/email")
+def email_settings_put(body: EmailSettingsIn, request: Request, user: User = Depends(sec.require_role("admin")),
+                       db: Session = Depends(get_db)):
+    data = body.model_dump()
+    data["host"] = data["host"].strip()
+    if data["from_address"]:
+        data["from_address"] = _clean_email(data["from_address"])
+    try:
+        cfg = mailer.save(db, data, user.username)
+    except mailer.MailError as e:
+        raise HTTPException(400, str(e))
+    audit(db, user.username, "email_settings_changed",
+          f"{'enabled' if cfg['enabled'] else 'disabled'}, {cfg['host']}:{cfg['port']} ({cfg['security']})"
+          + (", password changed" if body.password is not None else ""), client_ip(request))
+    return mailer.public_view(cfg)
+
+
+@app.post("/api/admin/email/test")
+async def email_test(body: EmailTestIn, request: Request, user: User = Depends(sec.require_role("admin")),
+                     db: Session = Depends(get_db)):
+    to = _clean_email(body.to)
+    subject, text, html_body = mailer.test_message(user.username)
+    try:
+        await mailer.send(mailer.load(db), to, subject, text, html_body)
+    except mailer.MailError as e:
+        audit(db, user.username, "email_test_failed", f"to {to}: {e}", client_ip(request))
+        raise HTTPException(502, str(e))
+    audit(db, user.username, "email_test", f"to {to}", client_ip(request))
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ web UI certificate (HTTPS)
+class CertIn(BaseModel):
+    cert_pem: str = Field(default="", max_length=webtls.MAX_PEM)
+    key_pem: str = Field(default="", max_length=webtls.MAX_PEM)
+    passphrase: str | None = Field(default=None, max_length=1024)
+    pkcs12_b64: str | None = Field(default=None, max_length=webtls.MAX_PEM * 2)
+    check_only: bool = False
+
+
+class SelfSignedIn(BaseModel):
+    names: list[str] = Field(min_length=1, max_length=20)
+    days: int = Field(default=365, ge=1, le=825)
+
+
+class RedirectIn(BaseModel):
+    redirect_http: bool
+
+
+def _cert_status(db) -> dict:
+    stored = webtls.load(db)
+    return {"installed": bool(stored), "info": stored["info"] if stored else None,
+            "source": stored.get("source") if stored else None,
+            "redirect_http": bool(stored and stored.get("redirect_http")),
+            "cert_pem": stored["cert_pem"] if stored else None, "runtime": webtls.runtime.status()}
+
+
+async def _install(db, request: Request, user: User, cert_pem: str, key_pem: str, info: dict, source: str) -> dict:
+    previous = webtls.load(db)
+    keep_redirect = bool(previous and previous.get("redirect_http"))  # replacing keeps the redirect choice
+    webtls.save(db, cert_pem, key_pem, info, source, user.username, keep_redirect)
+    try:
+        await webtls.apply(webtls.load(db))
+    except webtls.CertError as e:  # e.g. the HTTPS port is in use: put things back as they were
+        if previous:
+            webtls.save(db, previous["cert_pem"], previous["key_pem"], previous["info"], previous.get("source", ""),
+                        user.username, previous.get("redirect_http", False))
+        else:
+            webtls.delete(db, user.username)
+        raise HTTPException(400, str(e))
+    audit(db, user.username, "certificate_installed",
+          f"{source}: {info['subject']} (expires {info['not_after'][:10]}, sha256 {info['sha256'][:16]}…)",
+          client_ip(request))
+    return _cert_status(db)
+
+
+@app.get("/api/admin/certificate")
+def certificate_get(_: User = Depends(sec.require_role("admin")), db: Session = Depends(get_db)):
+    return _cert_status(db)
+
+
+@app.put("/api/admin/certificate")
+async def certificate_put(body: CertIn, request: Request, user: User = Depends(sec.require_role("admin")),
+                          db: Session = Depends(get_db)):
+    try:
+        if body.pkcs12_b64:
+            import base64
+            try:
+                data = base64.b64decode(body.pkcs12_b64, validate=True)
+            except ValueError:
+                raise webtls.CertError("Invalid file data") from None
+            cert_pem, key_pem, info = webtls.from_pkcs12(data, body.passphrase)
+            source = "PKCS#12 upload"
+        else:
+            cert_pem, key_pem, info = webtls.validate(body.cert_pem, body.key_pem, body.passphrase)
+            source = "PEM"
+    except webtls.CertError as e:
+        raise HTTPException(400, str(e))
+    if body.check_only:
+        return {"valid": True, "info": info}
+    return await _install(db, request, user, cert_pem, key_pem, info, source)
+
+
+@app.post("/api/admin/certificate/self-signed")
+async def certificate_self_signed(body: SelfSignedIn, request: Request,
+                                  user: User = Depends(sec.require_role("admin")), db: Session = Depends(get_db)):
+    try:
+        cert_pem, key_pem, info = webtls.generate_self_signed(body.names, body.days)
+    except webtls.CertError as e:
+        raise HTTPException(400, str(e))
+    return await _install(db, request, user, cert_pem, key_pem, info, "Self-signed")
+
+
+@app.patch("/api/admin/certificate")
+async def certificate_redirect(body: RedirectIn, request: Request, user: User = Depends(sec.require_role("admin")),
+                               db: Session = Depends(get_db)):
+    if body.redirect_http and request.url.scheme != "https":
+        raise HTTPException(400, "Open this page over HTTPS first: that proves the HTTPS address works "
+                                 "before plain HTTP is redirected to it.")
+    if body.redirect_http and not webtls.runtime.https_running:
+        raise HTTPException(400, "HTTPS is not running")
+    try:
+        webtls.set_redirect(db, body.redirect_http, user.username)
+    except webtls.CertError as e:
+        raise HTTPException(400, str(e))
+    webtls.runtime.redirect_http = body.redirect_http
+    audit(db, user.username, "https_redirect_" + ("on" if body.redirect_http else "off"), "", client_ip(request))
+    return _cert_status(db)
+
+
+@app.delete("/api/admin/certificate")
+async def certificate_delete(request: Request, user: User = Depends(sec.require_role("admin")),
+                             db: Session = Depends(get_db)):
+    old = webtls.load(db)
+    webtls.delete(db, user.username)
+    await webtls.apply(None)
+    if old:
+        audit(db, user.username, "certificate_removed", old["info"]["subject"], client_ip(request))
+    return _cert_status(db)
+
+
+# ------------------------------------------------------------------ node configuration
+class ConfigSetIn(BaseModel):
+    node: str = Field(min_length=1, max_length=64)  # node id, "masters" or "all"
+    name: str = Field(min_length=1, max_length=128)
+    value: str = Field(max_length=4096)
+
+
+class ConfigRewriteIn(BaseModel):
+    node: str = Field(min_length=1, max_length=64)
+
+
+@app.get("/api/clusters/{cluster_id}/config")
+async def node_config_get(cluster_id: int, node: str, _: User = Depends(sec.current_user)):
+    try:
+        return await node_config.get_config(_monitor(cluster_id), node)
+    except node_config.ConfigError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/clusters/{cluster_id}/config")
+async def node_config_set(cluster_id: int, body: ConfigSetIn, request: Request,
+                          user: User = Depends(_feature_role("CONFIG_EDIT_ROLE", "configuration editor")),
+                          db: Session = Depends(get_db)):
+    mon = _monitor(cluster_id)
+    try:
+        result = await node_config.set_config(mon, body.node, body.name.strip().lower(), body.value)
+    except node_config.ConfigError as e:
+        raise HTTPException(400, str(e))
+    for r in result["results"]:
+        if r["ok"]:
+            audit(db, user.username, "config_set",
+                  f"{mon.cfg.name} {r['node']}: {result['name']} {r['old']!r} -> {r['new']!r}", client_ip(request))
+        else:
+            audit(db, user.username, "config_set_failed",
+                  f"{mon.cfg.name} {r['node']}: {result['name']}: {r['error']}", client_ip(request))
+    return result
+
+
+@app.post("/api/clusters/{cluster_id}/config/rewrite")
+async def node_config_rewrite(cluster_id: int, body: ConfigRewriteIn, request: Request,
+                              user: User = Depends(_feature_role("CONFIG_EDIT_ROLE", "configuration editor")),
+                              db: Session = Depends(get_db)):
+    mon = _monitor(cluster_id)
+    try:
+        result = await node_config.rewrite_config(mon, body.node)
+    except node_config.ConfigError as e:
+        raise HTTPException(400, str(e))
+    for r in result["results"]:
+        audit(db, user.username, "config_rewrite" if r["ok"] else "config_rewrite_failed",
+              f"{mon.cfg.name} {r['node']}" + ("" if r["ok"] else f": {r['error']}"), client_ip(request))
+    return result
+
+
 # ------------------------------------------------------------------ live stream (SSE)
 @app.get("/api/stream")
 async def stream(request: Request, cluster: int | None = None, db: Session = Depends(get_db)):
@@ -531,4 +1005,14 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 def spa(path: str):
     if path.startswith("api/"):
         return JSONResponse({"detail": "Not found"}, status_code=404)
-    return FileResponse(STATIC / "index.html")
+    return HTMLResponse(_index_html(), headers={"Cache-Control": "no-cache"})
+
+
+@lru_cache(maxsize=1)
+def _index_html() -> str:
+    """index.html with ?v=<content hash> on every /static asset, so browsers never run stale code."""
+    def stamp(m: re.Match) -> str:
+        f = STATIC / m.group(2)
+        digest = hashlib.sha256(f.read_bytes()).hexdigest()[:12] if f.is_file() else __version__
+        return f'{m.group(1)}/static/{m.group(2)}?v={digest}"'
+    return re.sub(r'((?:src|href)=")/static/([^"?]+)"', stamp, (STATIC / "index.html").read_text(encoding="utf-8"))

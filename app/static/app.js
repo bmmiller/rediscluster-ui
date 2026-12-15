@@ -61,7 +61,7 @@ async function api(method, path, body) {
   if (!r.ok) {
     let msg = data && data.detail;
     if (Array.isArray(msg)) msg = msg.map((d) => `${(d.loc || []).slice(1).join(".")}: ${d.msg}`).join("\n");
-    throw new Error(msg || r.statusText);
+    throw Object.assign(new Error(msg || r.statusText), { status: r.status });
   }
   return data;
 }
@@ -93,7 +93,7 @@ async function setTheme(pref) {
 }
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => applyTheme(localStorage.getItem("rcm-theme") || "system"));
 const themeSeg = (pref) => `<div class="seg" data-theme-seg>
-  ${["light", "dark", "system"].map((v) => `<button data-v="${v}" class="${pref === v ? "on" : ""}" title="${v} theme">${{ light: "☀ Light", dark: "☾ Dark", system: "Auto" }[v]}</button>`).join("")}
+  ${["light", "dark", "system"].map((v) => `<button data-v="${v}" class="${pref === v ? "on" : ""}" title="${v} theme">${{ light: "☀ Light", dark: "☾ Dark", system: "◐ Auto" }[v]}</button>`).join("")}
 </div>`;
 document.addEventListener("click", (e) => {
   const b = e.target.closest(".seg[data-theme-seg] button");
@@ -146,6 +146,8 @@ function cleanupView() {
 async function route() {
   cleanupView();
   const path = location.hash.slice(1) || "/";
+  const invite = path.match(/^\/invite\/([\w-]{20,128})$/);
+  if (invite) return renderInvite(invite[1]);  // works signed in or out
   if (!S.me && path !== "/login") {
     try { S.me = await api("GET", "/api/me"); applyTheme(S.me.theme || "system"); }
     catch { return go("/login"); }
@@ -157,6 +159,8 @@ async function route() {
   if ((m = path.match(/^\/cluster\/(\d+)$/))) return renderCluster(+m[1]);
   if (path === "/users" && can("admin")) return renderUsers();
   if (path === "/audit" && can("admin")) return renderAudit();
+  if (path === "/certificates" && can("admin")) return renderCertificates();
+  if (path === "/email" && can("admin")) return renderEmail();
   if (path === "/account") return renderAccount();
   go("/");
 }
@@ -171,20 +175,27 @@ function shell(content, active) {
   $("#app").innerHTML = `<div class="shell">
     <aside class="sidebar">
       <div class="brand"><img src="/static/favicon.svg" alt="">Redis Cluster Manager</div>
+      <div class="app-version" title="Redis Cluster Manager version">v${esc(me.version || "")}</div>
       <nav class="nav">
         <a href="#/" class="${active === "dash" ? "active" : ""}">▦ Overview</a>
         <div class="navsec">Clusters</div>
         <div id="nav-clusters">${cl || '<div class="muted small" style="padding:4px 10px">None yet</div>'}</div>
         ${can("admin") ? `<div class="navsec">Administration</div>
           <a href="#/users" class="${active === "users" ? "active" : ""}">👥 Users</a>
-          <a href="#/audit" class="${active === "audit" ? "active" : ""}">📜 Audit log</a>` : ""}
+          <a href="#/audit" class="${active === "audit" ? "active" : ""}">📜 Audit log</a>
+          <a href="#/certificates" class="${active === "certs" ? "active" : ""}">🔐 Certificates</a>
+          <a href="#/email" class="${active === "email" ? "active" : ""}">✉️ Email delivery</a>` : ""}
       </nav>
       <div class="footer">
         ${themeSeg(me.theme || "system")}
-        <a class="userchip" href="#/account" title="Account settings"><span class="avatar">${esc(me.username.slice(0, 2))}</span>
-          <span class="grow"><b>${esc(me.username)}</b><br><span class="muted small">${esc(me.role)}</span></span></a>
-        <button class="ghost sm" id="logout">⎋ Sign out</button>
-        <div class="muted small" style="padding:0 8px">v${esc(me.version || "")}</div>
+        <div class="userchip ${active === "account" ? "active" : ""}"><span class="avatar">${esc(me.username.slice(0, 2))}</span>
+          <span class="grow"><b>${esc(me.username)}</b><br><span class="muted small">${esc(me.role)}</span></span>
+          <a class="gear" href="#/account" title="My settings" aria-label="My settings"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M10.3 3.2h3.4l.5 2.4 1.7.9 2.3-.9 1.7 2.9-1.9 1.6v2l1.9 1.6-1.7 2.9-2.3-.9-1.7.9-.5 2.4h-3.4l-.5-2.4-1.7-.9-2.3.9-1.7-2.9 1.9-1.6v-2L4.1 8.5l1.7-2.9 2.3.9 1.7-.9z"/>
+            <circle class="hole" cx="12" cy="12" r="2.8"/></svg></a></div>
+        <button class="ghost sm signout" id="logout"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M14 3H6.5A1.5 1.5 0 0 0 5 4.5v15A1.5 1.5 0 0 0 6.5 21H14"/><path d="M14 3v18"/><circle cx="11" cy="12.5" r=".9"/>
+          <path d="M17 12h5M19.5 9l3 3-3 3"/></svg>Sign out</button>
       </div>
     </aside>
     <main id="main">${content}</main></div>`;
@@ -262,6 +273,39 @@ function renderForcePassword() {
       await api("POST", "/api/me/password", { current_password: $("#cp").value, new_password: $("#np").value });
       S.me.must_change_password = false; toast("Password updated", "ok"); go("/");
     } catch (err) { $("#perr").innerHTML = `<div class="error-box">${esc(err.message)}</div>`; }
+  };
+}
+
+// ---------------------------------------------------------------- invitation (public)
+async function renderInvite(token) {
+  const page = (inner) => ($("#app").innerHTML = `<div class="login-wrap"><div class="card login">
+    <div class="brand"><img src="/static/favicon.svg" alt="">Redis Cluster Manager</div>${inner}</div></div>`);
+  page(`<div class="muted" style="text-align:center">Checking your invitation…</div>`);
+  let inv;
+  try { inv = await api("POST", "/api/invites/lookup", { token }); }
+  catch (err) {
+    page(`<div class="error-box">${esc(err.message)}</div><a class="btn mt" href="#/login">Go to sign in</a>`);
+    return;
+  }
+  page(`<h2 style="text-align:center">${inv.reset ? "Choose a new password" : `Welcome, ${esc(inv.username)}`}</h2>
+    <p class="muted" style="text-align:center;margin-top:0">${inv.reset ? "Your old password stops working once you set a new one." : `Choose a password to finish setting up your account (${esc(inv.role)}).`}</p>
+    <form id="if"><label>Username</label><input type="text" value="${esc(inv.username)}" autocomplete="username" readonly>
+      ${passwordFields("i")}<div id="ierr"></div>
+      <button class="primary mt" style="width:100%;justify-content:center" type="submit">Set password and sign in</button></form>
+    <p class="small muted" style="text-align:center">This link expires ${fmt.date(inv.expires)}.</p>`);
+  wireStrength("i");
+  $("#inp").focus();
+  $("#if").onsubmit = async (e) => {
+    e.preventDefault();
+    if ($("#inp").value !== $("#inp2").value) { $("#ierr").innerHTML = `<div class="error-box">Passwords do not match</div>`; return; }
+    try {
+      S.me = await api("POST", "/api/invites/accept", { token, password: $("#inp").value });
+      S.me = await api("GET", "/api/me");
+      applyTheme(S.me.theme || "system");
+      history.replaceState(null, "", location.pathname + "#/");  // drop the used token from the address bar
+      toast("Welcome! Your password is set.", "ok");
+      route();
+    } catch (err) { $("#ierr").innerHTML = `<div class="error-box">${esc(err.message)}</div>`; }
   };
 }
 
@@ -424,7 +468,7 @@ async function renderCluster(id) {
   await loadClusters();
   const c = S.clusters.find((x) => x.id === id);
   if (!c) { toast("Cluster not found", "error"); return go("/"); }
-  S.view = { id, tab: "topology" };
+  S.view = { id, tab: "topology", drawn: null };
   shell(`<div class="page-head">
       <div class="grow"><h1>${esc(c.name)}</h1>
         <div class="sub mono">${esc(c.seed)}${c.username ? " · user " + esc(c.username) : ""}${c.tls_enabled ? " · 🔒 TLS" + (c.tls_verify ? "" : " (no verify)") : ""}</div></div>
@@ -442,7 +486,7 @@ async function renderCluster(id) {
     </div>
     <div class="card mt"><h2>Hash slot distribution</h2><div id="slots"></div></div>
     <div class="tabs mt" id="ctabs">
-      ${["topology", "nodes", "info", "events"].map((t) => `<button data-t="${t}" class="${t === "topology" ? "on" : ""}">${{ topology: "Topology & failover", nodes: "Node metrics", info: "Cluster info & health", events: "Events" }[t]}</button>`).join("")}
+      ${["topology", "nodes", "info", "events", "config", ...(S.me.features?.explorer ? ["explorer"] : []), ...(S.me.features?.console ? ["console"] : [])].map((t) => `<button data-t="${t}" class="${t === "topology" ? "on" : ""}">${{ topology: "Topology & failover", nodes: "Node metrics", info: "Cluster info & health", events: "Events", config: "Configuration", explorer: "Data explorer", console: "CLI console" }[t]}</button>`).join("")}
     </div>
     <div id="ctab"></div>`, "c" + id);
 
@@ -455,6 +499,7 @@ async function renderCluster(id) {
   }
   $$("#ctabs button").forEach((b) => (b.onclick = () => {
     S.view.tab = b.dataset.t;
+    S.view.drawn = null;
     $$("#ctabs button").forEach((x) => x.classList.toggle("on", x === b));
     drawClusterTab();
   }));
@@ -561,6 +606,13 @@ function drawClusterTab() {
   const st = S.cluster, el = $("#ctab");
   if (!st || !el) return;
   const tab = S.view.tab;
+  // Console and explorer keep their own state: build them once, never on live updates.
+  if (tab === "console" || tab === "explorer" || tab === "config") {
+    if (S.view.drawn !== tab) { S.view.drawn = tab; ({ console: consoleTab, explorer: explorerTab, config: configTab })[tab](el, st); }
+    else if (tab === "console") refreshConsoleTargets(st);
+    return;
+  }
+  S.view.drawn = tab;
   if (tab === "topology") el.innerHTML = topologyHtml(st);
   else if (tab === "nodes") el.innerHTML = nodesTableHtml(st);
   else if (tab === "info") el.innerHTML = clusterInfoHtml(st);
@@ -724,10 +776,11 @@ async function nodeModal(nodeId) {
         ${d.latency.map((r) => `<tr><td>${esc(r[0])}</td><td>${new Date(r[1] * 1000).toLocaleString()}</td><td class="num">${esc(r[2])}</td><td class="num">${esc(r[3])}</td></tr>`).join("")}</tbody></table>`
         : `<div class="empty">No latency spikes recorded.<br><span class="small">Enable with <code>CONFIG SET latency-monitor-threshold 100</code>.</span></div>`);
     } else if (t === "config") {
-      el.innerHTML = err(d.config) || `<input type="text" id="cfgq" placeholder="Filter config…" class="mb"><div class="table-wrap" style="max-height:60vh"><table class="kv"><tbody id="cfgb">
+      el.innerHTML = err(d.config) || `<div class="row mb"><input type="text" id="cfgq" placeholder="Filter config…" class="grow" style="width:auto"><button class="sm" id="cfg-open">Open in Configuration tab ›</button></div><div class="table-wrap" style="max-height:60vh"><table class="kv"><tbody id="cfgb">
         ${Object.entries(d.config).map(([k, v]) => `<tr data-k="${esc(k)}"><td class="mono">${esc(k)}</td><td class="mono">${esc(v)}</td></tr>`).join("")}</tbody></table></div>`;
       const q = $("#cfgq", el);
       if (q) q.oninput = () => $$("#cfgb tr", el).forEach((r) => r.classList.toggle("hidden", !r.dataset.k.includes(q.value.toLowerCase())));
+      if ($("#cfg-open", el)) $("#cfg-open", el).onclick = () => { (S.view.cfg ||= {}).node = nodeId; S.view.cfg.editing = null; m.close(); selectClusterTab("config"); };
     } else {
       el.innerHTML = err(d.info_raw) || `<pre class="raw">${esc(d.info_raw)}</pre>`;
     }
@@ -772,6 +825,319 @@ function nodeOverview(n) {
   </div>`;
 }
 
+// ---------------------------------------------------------------- node configuration
+function selectClusterTab(t) {
+  const b = $(`#ctabs button[data-t="${t}"]`);
+  if (b) { b.click(); b.scrollIntoView({ block: "nearest" }); }
+}
+
+function configTab(el, st) {
+  const C = (S.view.cfg ||= { node: null, category: "", q: "", differs: false, data: null, editing: null });
+  const nodes = [...st.nodes].sort((a, b) => (a.role === b.role ? a.addr.localeCompare(b.addr) : a.role === "master" ? -1 : 1));
+  if (!C.node || !nodes.some((n) => n.id === C.node)) C.node = (nodes.find((n) => n.role === "master" && n.reachable) || nodes[0])?.id;
+  const canEdit = !!S.me.features?.config_edit;
+  el.innerHTML = `<div class="card cfg">
+    <div class="row cfg-bar">
+      <select id="cfg-node" style="width:auto">${nodes.map((n) => `<option value="${esc(n.id)}" ${n.id === C.node ? "selected" : ""} ${n.reachable ? "" : "disabled"}>${esc(n.addr)} (${n.role}${n.reachable ? "" : ", unreachable"})</option>`).join("")}</select>
+      <select id="cfg-cat" style="width:auto"><option value="">All categories</option></select>
+      <input type="text" id="cfg-q" placeholder="Search settings…" value="${esc(C.q)}" style="width:220px">
+      <label class="row small" style="gap:6px"><input type="checkbox" id="cfg-diff" ${C.differs ? "checked" : ""}> Only settings that differ</label>
+      <span class="grow"></span>
+      <button class="sm" id="cfg-refresh">↻ Refresh</button>
+      ${canEdit ? `<button class="sm" id="cfg-rewrite" title="Save the running configuration to redis.conf (CONFIG REWRITE)">💾 Rewrite config file</button>` : ""}
+    </div>
+    <div class="small muted" id="cfg-note"></div>
+    <div id="cfg-body" class="mt"><div class="muted">Loading…</div></div>
+  </div>`;
+  const load = async () => {
+    $("#cfg-body").innerHTML = `<div class="muted">Loading…</div>`;
+    try { C.data = await api("GET", `/api/clusters/${S.view.id}/config?node=${encodeURIComponent(C.node)}`); }
+    catch (err) { $("#cfg-body").innerHTML = `<div class="error-box">${esc(err.message)}</div>`; return; }
+    const cat = $("#cfg-cat");
+    cat.innerHTML = `<option value="">All categories</option>` + C.data.categories.map((c) => `<option ${c === C.category ? "selected" : ""}>${esc(c)}</option>`).join("");
+    const nd = C.data.items.filter((i) => i.differs).length;
+    $("#cfg-note").innerHTML = `${fmt.num(C.data.items.length)} settings on <span class="mono">${esc(C.data.node.addr)}</span> (${esc(C.data.node.role)}).
+      Settings marked <b class="cfg-star">*</b> differ across cluster nodes (${nd} compared with ${C.data.compared_with} other node${C.data.compared_with === 1 ? "" : "s"})${C.data.unreachable.length ? `; not compared: ${esc(C.data.unreachable.join(", "))}` : ""}.
+      ${canEdit ? "" : " Changing settings requires the " + esc(S.me.config_edit_role || "admin") + " role."}`;
+    draw();
+  };
+  const draw = () => {
+    if (!C.data) return;
+    const q = C.q.toLowerCase();
+    const items = C.data.items.filter((i) => (!C.category || i.category === C.category) && (!C.differs || i.differs) &&
+      (!q || i.name.includes(q) || i.value.toLowerCase().includes(q) || i.help.toLowerCase().includes(q)));
+    const groups = C.data.categories.filter((c) => !C.category || c === C.category)
+      .map((c) => [c, items.filter((i) => i.category === c)]).filter(([, l]) => l.length);
+    $("#cfg-body").innerHTML = groups.length ? `<table class="cfg-table"><tbody>${groups.map(([c, list]) => `
+      <tr class="cfg-cat"><th colspan="3">${esc(c)} <span class="muted small">${list.length}</span></th></tr>
+      ${list.map((i) => cfgRow(i, canEdit, C.editing === i.name)).join("")}`).join("")}</tbody></table>`
+      : `<div class="muted">No settings match.</div>`;
+    $$("[data-edit]", el).forEach((b) => (b.onclick = () => { C.editing = b.dataset.edit; draw(); const inp = $("#cfg-val"); if (inp) { inp.focus(); inp.select(); } }));
+    $$("[data-cancel]", el).forEach((b) => (b.onclick = () => { C.editing = null; draw(); }));
+    $$("[data-diff]", el).forEach((b) => (b.onclick = () => b.closest("tr").querySelector(".cfg-values").classList.toggle("hidden")));
+    const form = $("#cfg-form");
+    if (form) {
+      $("#cfg-val").addEventListener("keydown", (e) => { if (e.key === "Escape") { C.editing = null; draw(); } });
+      form.onsubmit = async (e) => {
+        e.preventDefault();
+        const item = C.data.items.find((i) => i.name === C.editing);
+        const value = $("#cfg-val").value, scope = $("#cfg-scope").value;
+        const where = scope === C.node ? `node <span class="mono">${esc(C.data.node.addr)}</span>` : scope === "masters" ? "<b>all masters</b>" : "<b>every node</b>";
+        if (value === item.value && scope === C.node) { C.editing = null; return draw(); }
+        if (item.risky && !(await confirmBox("Change setting", `<p>Set <b class="mono">${esc(item.name)}</b> to <b class="mono">${esc(value || '""')}</b> on ${where}?</p>
+            <p class="small muted">${esc(item.help)}</p><div class="warn-box">This setting can affect availability or connectivity. It takes effect immediately.</div>`, "Apply", true))) return;
+        try {
+          const r = await api("POST", `/api/clusters/${S.view.id}/config`, { node: scope, name: item.name, value });
+          const bad = r.results.filter((x) => !x.ok);
+          if (bad.length) toast(`${item.name}: failed on ${bad.map((x) => `${x.node} (${x.error})`).join("; ")}`, "error", 9000);
+          if (r.results.some((x) => x.ok)) toast(`${item.name} updated on ${r.results.filter((x) => x.ok).length} node${r.results.filter((x) => x.ok).length === 1 ? "" : "s"}. Use “Rewrite config file” to keep it after a restart.`, "ok", 7000);
+          C.editing = null;
+          await load();
+        } catch (err) { toast(err.message, "error", 8000); }
+      };
+    }
+  };
+  $("#cfg-node").onchange = (e) => { C.node = e.target.value; C.editing = null; load(); };
+  $("#cfg-cat").onchange = (e) => { C.category = e.target.value; draw(); };
+  $("#cfg-q").oninput = (e) => { C.q = e.target.value; draw(); };
+  $("#cfg-diff").onchange = (e) => { C.differs = e.target.checked; draw(); };
+  $("#cfg-refresh").onclick = load;
+  if ($("#cfg-rewrite")) $("#cfg-rewrite").onclick = async () => {
+    const addr = C.data?.node.addr || "";
+    const m = modal({
+      title: "Rewrite configuration file",
+      body: `<p>Save the running configuration (including changes made here) to the configuration file so it survives a restart.</p>
+        <label class="small muted">Nodes</label><select id="rw-scope"><option value="${esc(C.node)}">This node (${esc(addr)})</option><option value="all">All nodes</option></select>`,
+      foot: `<button data-close2>Cancel</button><button class="primary" id="rw-go">Rewrite</button>`,
+    });
+    m.el.querySelector("[data-close2]").onclick = m.close;
+    $("#rw-go", m.el).onclick = async () => {
+      try {
+        const r = await api("POST", `/api/clusters/${S.view.id}/config/rewrite`, { node: $("#rw-scope", m.el).value });
+        m.close();
+        const bad = r.results.filter((x) => !x.ok);
+        if (bad.length) toast(`Rewrite failed on ${bad.map((x) => `${x.node}: ${x.error}`).join("; ")}`, "error", 9000);
+        else toast(`Configuration file rewritten on ${r.results.length} node${r.results.length === 1 ? "" : "s"}`, "ok");
+      } catch (err) { toast(err.message, "error"); }
+    };
+  };
+  load();
+}
+
+function cfgRow(i, canEdit, editing) {
+  const name = `<td class="cfg-name"><span class="mono">${esc(i.name)}</span>${i.differs ? `<button class="ghost cfg-star" data-diff title="Differs across nodes: show values">*</button>` : ""}
+      ${i.help ? `<div class="cfg-desc">${esc(i.help)}</div>` : ""}</td>`;
+  const roleOf = (a) => S.cluster?.nodes.find((n) => n.addr === a)?.role?.[0]?.toUpperCase() || "";
+  const diffs = i.values ? `<div class="cfg-values hidden">${Object.entries(i.values).sort(([a], [b]) => a.localeCompare(b)).map(([a, v]) => `<div><span class="mono muted">${esc(a)}</span><span class="small muted">${roleOf(a)}</span><span class="mono">${esc(v === "" ? '""' : v)}</span></div>`).join("")}</div>` : "";
+  if (editing) {
+    return `<tr class="cfg-row editing">${name}<td colspan="2"><form id="cfg-form" class="row" autocomplete="off">
+      <input type="text" id="cfg-val" class="mono grow" style="width:auto;min-width:160px" value="${esc(i.value)}" spellcheck="false">
+      <select id="cfg-scope" style="width:auto" title="Where to apply"><option value="${esc(S.view.cfg.node)}">This node</option><option value="masters">All masters</option><option value="all">All nodes</option></select>
+      <button class="primary sm" type="submit">Save</button><button class="sm" type="button" data-cancel>Cancel</button></form>${diffs}</td></tr>`;
+  }
+  const val = i.secret ? `<span class="muted">${esc(i.value)} · hidden</span>` : i.value === "" ? `<span class="muted">—</span>` : `<span class="mono">${esc(i.value)}</span>`;
+  const action = canEdit && i.editable ? `<button class="ghost sm" data-edit="${esc(i.name)}" title="Edit">✎</button>`
+    : `<span class="muted small" title="${i.secret ? "Secrets can't be viewed or changed here" : "Can't be changed while Redis is running"}">${i.secret ? "🔒" : canEdit ? "read-only" : ""}</span>`;
+  return `<tr class="cfg-row ${i.editable ? "" : "ro"}">${name}<td class="cfg-value">${val}${diffs}</td><td class="cfg-act">${action}</td></tr>`;
+}
+
+// ---------------------------------------------------------------- CLI console
+const CON = { history: JSON.parse(sessionStorage.getItem("rcm-con-hist") || "[]"), pos: -1, target: "auto", out: [] };
+
+function consoleTargetOptions(st) {
+  const nodes = [...st.nodes].sort((a, b) => (a.role === b.role ? a.addr.localeCompare(b.addr) : a.role === "master" ? -1 : 1));
+  return `<option value="auto">Auto (route by key)</option><option value="masters">All masters</option><option value="all">All nodes</option>
+    <optgroup label="Single node">${nodes.map((n) => `<option value="${esc(n.id)}">${esc(n.addr)} (${n.role})</option>`).join("")}</optgroup>`;
+}
+function refreshConsoleTargets(st) {
+  const sel = $("#con-target");
+  if (!sel || sel.dataset.n === String(st.nodes.map((n) => n.id + n.role).join())) return;
+  sel.dataset.n = st.nodes.map((n) => n.id + n.role).join();
+  sel.innerHTML = consoleTargetOptions(st);
+  sel.value = [...sel.options].some((o) => o.value === CON.target) ? CON.target : "auto";
+}
+
+function consoleTab(el, st) {
+  el.innerHTML = `<div class="card console">
+    <div class="row mb">
+      <label class="small muted" for="con-target">Run on</label>
+      <select id="con-target" style="width:auto"></select>
+      <span class="grow"></span>
+      <button class="sm ghost" id="con-help">Help</button>
+      <button class="sm ghost" id="con-clear">Clear</button>
+    </div>
+    <pre class="con-out" id="con-out" tabindex="0"></pre>
+    <form class="con-in" id="con-form" autocomplete="off">
+      <span class="mono prompt">${esc(S.clusters.find((c) => c.id === S.view.id)?.name || "redis")}&gt;</span>
+      <input type="text" id="con-cmd" class="mono" spellcheck="false" placeholder="e.g. GET user:1 · CLUSTER INFO · DBSIZE" maxlength="65536">
+      <button class="primary sm" type="submit">Run</button>
+    </form>
+    <div class="small muted mt">Commands run with the cluster's stored credentials. Keyed commands go to the master that owns the key's slot.
+      Blocking and streaming commands (MONITOR, SUBSCRIBE, BLPOP…) are not available${can("admin") ? "; destructive ones ask for confirmation" : "; destructive ones (FLUSHALL, CONFIG SET, KEYS…) need an administrator"}. Every command is recorded in the audit log (name and key only).</div>
+  </div>`;
+  refreshConsoleTargets(st);
+  const out = $("#con-out"), input = $("#con-cmd"), sel = $("#con-target");
+  const print = (html) => { CON.out.push(html); if (CON.out.length > 400) CON.out.shift(); out.insertAdjacentHTML("beforeend", html); out.scrollTop = out.scrollHeight; };
+  out.innerHTML = CON.out.join("") || `<span class="muted">Connected to ${esc(S.clusters.find((c) => c.id === S.view.id)?.name)} — type HELP for tips.\n</span>`;
+  out.scrollTop = out.scrollHeight;
+  sel.value = CON.target;
+  sel.onchange = () => (CON.target = sel.value);
+  $("#con-clear").onclick = () => { CON.out = []; out.innerHTML = ""; input.focus(); };
+  const help = () => print(`<span class="muted">Tips:
+  • Type any Redis command: GET key, HGETALL key, TTL key, SCAN 0 MATCH user:* COUNT 100, INFO memory
+  • Quote arguments with spaces: SET greeting "hello world"   (\\n, \\t and \\xNN escapes work inside "…")
+  • "Run on" sends a command to all masters (e.g. DBSIZE, SCAN) or to one node (e.g. INFO replication)
+  • ↑ / ↓ recall earlier commands; Ctrl+L clears the screen
+</span>`);
+  $("#con-help").onclick = help;
+  out.onclick = () => { if (!getSelection().toString()) input.focus(); };
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+      if (!CON.history.length) return;
+      e.preventDefault();
+      CON.pos = Math.max(-1, Math.min(CON.history.length - 1, CON.pos + (e.key === "ArrowUp" ? 1 : -1)));
+      input.value = CON.pos < 0 ? "" : CON.history[CON.history.length - 1 - CON.pos];
+    } else if (e.key === "l" && e.ctrlKey) { e.preventDefault(); $("#con-clear").click(); }
+  });
+  $("#con-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const cmd = input.value.trim();
+    if (!cmd) return;
+    if (CON.history[CON.history.length - 1] !== cmd) { CON.history.push(cmd); if (CON.history.length > 200) CON.history.shift(); }
+    sessionStorage.setItem("rcm-con-hist", JSON.stringify(CON.history));
+    CON.pos = -1; input.value = "";
+    print(`<span class="con-cmd">${esc(sel.selectedOptions[0]?.text.replace(/ \(.*/, "") || "")}&gt; ${esc(cmd)}</span>\n`);
+    if (/^(help|\?)$/i.test(cmd)) return help();
+    if (/^(clear|cls)$/i.test(cmd)) return $("#con-clear").click();
+    input.disabled = true;
+    const send = (confirm) => api("POST", `/api/clusters/${S.view.id}/console`, { command: cmd, target: sel.value, confirm });
+    try {
+      let r;
+      try { r = await send(false); }
+      catch (err) {
+        if (err.status !== 409) throw err;
+        const ok = await confirmBox("Confirm command", `<p>${esc(err.message)}</p><pre class="raw">${esc(cmd)}</pre><p class="small muted">Target: ${esc(sel.selectedOptions[0]?.text || sel.value)}</p>`, "Run command", true);
+        if (!ok) { print(`<span class="muted">(cancelled)</span>\n`); return; }
+        r = await send(true);
+      }
+      const multi = r.results.length > 1;
+      for (const x of r.results) {
+        if (multi) print(`<span class="con-node">── ${esc(x.node)} (${esc(x.role || "?")}) · ${x.ms} ms</span>\n`);
+        print(`<span class="${x.error ? "con-err" : ""}">${esc(x.output)}</span>\n`);
+      }
+      if (!multi && r.results[0]) print(`<span class="con-meta">${esc(r.results[0].node)} · ${r.results[0].ms} ms</span>\n`);
+    } catch (err) {
+      print(`<span class="con-err">(error) ${esc(err.message)}</span>\n`);
+    } finally {
+      input.disabled = false; input.focus();
+    }
+  };
+  input.focus();
+}
+
+// ---------------------------------------------------------------- data explorer
+const TYPE_COLORS = { string: "info", hash: "ok", list: "warn", set: "master", zset: "error", stream: "neutral" };
+const typeBadge = (t) => `<span class="badge ${TYPE_COLORS[t] || "neutral"} ktype">${esc(t)}</span>`;
+const ttlText = (ms) => (ms == null ? "" : ms < 0 ? (ms === -1 ? "no expiry" : "–") : fmt.dur(ms / 1000));
+const kval = (v) => `<span class="${v.binary ? "bin" : ""}">${esc(v.text)}</span>`;
+
+function explorerTab(el) {
+  const X = (S.view.ex ||= { pattern: "*", type: "", keys: [], cursor: null, selected: null, scanned: false });
+  el.innerHTML = `<div class="explorer">
+    <div class="card ex-list">
+      <form class="row" id="ex-form">
+        <input type="text" id="ex-pattern" class="mono grow" style="width:auto" placeholder="Pattern, e.g. user:*  (or an exact key)" value="${esc(X.pattern)}">
+        <select id="ex-type" style="width:auto"><option value="">All types</option>${["string", "hash", "list", "set", "zset", "stream"].map((t) => `<option ${X.type === t ? "selected" : ""}>${t}</option>`).join("")}</select>
+        <button class="primary sm" type="submit">Scan</button>
+      </form>
+      <div class="small muted" id="ex-count"></div>
+      <div class="ex-keys" id="ex-keys"></div>
+      <div class="row"><button class="sm" id="ex-more" hidden>Load more</button><span class="small muted grow right" id="ex-status"></span></div>
+    </div>
+    <div class="card ex-detail" id="ex-detail"><div class="muted">Select a key to view its value.</div></div>
+  </div>`;
+  const keysEl = $("#ex-keys");
+  const drawKeys = () => {
+    $("#ex-count").textContent = X.scanned ? `${fmt.num(X.keys.length)} key${X.keys.length === 1 ? "" : "s"} loaded${X.cursor ? " (more available)" : ""}` : "";
+    keysEl.innerHTML = X.keys.length ? X.keys.map((k) => `<button class="ex-key ${X.selected === k.k ? "on" : ""}" data-k="${esc(k.k)}">${typeBadge(k.type)}<span class="mono kname">${kval(k.key)}</span><span class="small muted nowrap">${esc(ttlText(k.ttl_ms))}</span></button>`).join("")
+      : X.scanned ? `<div class="muted small" style="padding:12px 4px">No matching keys.</div>` : "";
+    $("#ex-more").hidden = !X.cursor;
+    $$(".ex-key", keysEl).forEach((b) => (b.onclick = () => { X.selected = b.dataset.k; $$(".ex-key", keysEl).forEach((x) => x.classList.toggle("on", x === b)); showKey(b.dataset.k); }));
+  };
+  const scan = async (more) => {
+    X.pattern = $("#ex-pattern").value.trim() || "*";
+    X.type = $("#ex-type").value;
+    if (!more) { X.keys = []; X.cursor = null; }
+    $("#ex-status").textContent = "Scanning…";
+    try {
+      const q = new URLSearchParams({ pattern: X.pattern, count: "200", ...(X.type ? { type: X.type } : {}), ...(more && X.cursor ? { cursor: X.cursor } : {}) });
+      const r = await api("GET", `/api/clusters/${S.view.id}/keys?${q}`);
+      const seen = new Set(X.keys.map((k) => k.k));
+      X.keys.push(...r.keys.filter((k) => !seen.has(k.k)));
+      X.cursor = r.cursor; X.scanned = true;
+      $("#ex-status").textContent = r.exact ? "exact key lookup" : `scanned ${r.scanned_nodes} master${r.scanned_nodes === 1 ? "" : "s"}`;
+      drawKeys();
+    } catch (err) { $("#ex-status").textContent = ""; toast(err.message, "error"); }
+  };
+  $("#ex-form").onsubmit = (e) => { e.preventDefault(); scan(false); };
+  $("#ex-more").onclick = () => scan(true);
+  drawKeys();
+  if (X.selected) showKey(X.selected); else if (!X.scanned) scan(false);
+}
+
+function prettyValue(v) {
+  if (!v.binary) {
+    const t = v.text.trim();
+    if ((t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))) {
+      try { return { html: esc(JSON.stringify(JSON.parse(t), null, 2)), json: true }; } catch { /* not JSON */ }
+    }
+  }
+  return { html: kval(v), json: false };
+}
+
+async function showKey(k) {
+  const el = $("#ex-detail");
+  if (!el) return;
+  el.innerHTML = `<div class="muted">Loading…</div>`;
+  let d;
+  try { d = await api("GET", `/api/clusters/${S.view.id}/keys/${encodeURIComponent(k)}`); }
+  catch (err) { el.innerHTML = `<div class="error-box">${esc(err.message)}</div>`; return; }
+  if (S.view.ex?.selected !== k) return;
+  if (!d.exists) { el.innerHTML = `<div class="mono">${kval(d.key)}</div><div class="muted mt">This key no longer exists (deleted or expired).</div>`; return; }
+  const more = d.truncated ? `<div class="small muted mt">Showing ${fmt.num(Array.isArray(d.value) ? d.value.length : 65536)}${Array.isArray(d.value) ? "" : " bytes"} of ${fmt.num(d.length)}. Use the CLI console for the rest.</div>` : "";
+  const tbl = (head, rows) => `<div class="table-wrap ex-val"><table><thead><tr>${head.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`;
+  let body = "";
+  if (d.type === "string") { const p = prettyValue(d.value); body = `<pre class="raw ex-str">${p.html}</pre>${p.json ? `<div class="small muted">Formatted as JSON</div>` : ""}`; }
+  else if (d.type === "hash") body = tbl(["Field", "Value"], d.value.map((r) => `<tr><td class="mono">${kval(r.field)}</td><td class="mono">${kval(r.value)}</td></tr>`));
+  else if (d.type === "list") body = tbl(["#", "Element"], d.value.map((v, i) => `<tr><td class="muted">${i}</td><td class="mono">${kval(v)}</td></tr>`));
+  else if (d.type === "set") body = tbl(["Member"], d.value.map((v) => `<tr><td class="mono">${kval(v)}</td></tr>`));
+  else if (d.type === "zset") body = tbl(["Score", "Member"], d.value.map((r) => `<tr><td class="mono right">${esc(r.score)}</td><td class="mono">${kval(r.member)}</td></tr>`));
+  else if (d.type === "stream") body = tbl(["Entry ID", "Fields"], d.value.map((e) => `<tr><td class="mono nowrap">${esc(e.id)}</td><td class="mono">${e.fields.map((f) => `<b>${kval(f.field)}</b>: ${kval(f.value)}`).join("<br>")}</td></tr>`));
+  else body = d.value ? `<pre class="raw">${kval(d.value)}</pre>` : `<div class="muted">No viewer for type ${esc(d.type)}. Use the CLI console.</div>`;
+  el.innerHTML = `<div class="row ex-head">${typeBadge(d.type)}<h2 class="mono grow kname" style="margin:0">${kval(d.key)}</h2>
+      <button class="sm" id="ex-refresh">Refresh</button>${can("operator") ? `<button class="sm danger" id="ex-del">Delete</button>` : ""}</div>
+    <div class="ex-meta small">
+      <span><b>TTL</b> ${esc(ttlText(d.ttl_ms) || "–")}</span>
+      ${d.length != null ? `<span><b>${d.type === "string" ? "Length" : "Items"}</b> ${fmt.num(d.length)}</span>` : ""}
+      <span><b>Memory</b> ${fmt.bytes(d.memory)}</span>
+      <span><b>Encoding</b> ${esc(d.encoding || "–")}</span>
+      <span><b>Slot</b> ${d.slot}</span>
+      <span><b>Node</b> <span class="mono">${esc(d.node)}</span></span>
+    </div>
+    ${body}${more}`;
+  $("#ex-refresh").onclick = () => showKey(k);
+  if ($("#ex-del")) $("#ex-del").onclick = async () => {
+    if (!(await confirmBox("Delete key", `Permanently delete <b class="mono">${kval(d.key)}</b> from the cluster? This cannot be undone.`, "Delete key", true))) return;
+    try {
+      await api("DELETE", `/api/clusters/${S.view.id}/keys/${encodeURIComponent(k)}`);
+      toast("Key deleted", "ok");
+      const X = S.view.ex; X.keys = X.keys.filter((x) => x.k !== k); X.selected = null;
+      $$(`.ex-key`).forEach((b) => { if (b.dataset.k === k) b.remove(); });
+      el.innerHTML = `<div class="muted">Key deleted.</div>`;
+    } catch (err) { toast(err.message, "error"); }
+  };
+}
+
 // ---------------------------------------------------------------- users
 async function renderUsers() {
   await loadClusters();
@@ -782,13 +1148,20 @@ async function renderUsers() {
 }
 async function drawUsers() {
   const users = await api("GET", "/api/users");
-  $("#ulist").innerHTML = `<table><thead><tr><th>User</th><th>Role</th><th>Status</th><th>Theme</th><th>Created</th><th>Last login</th><th></th></tr></thead><tbody>
+  const status = (u) => !u.is_active ? '<span class="badge neutral">disabled</span>'
+    : u.invite_expired ? '<span class="badge error" title="The invitation link expired">invite expired</span>'
+    : u.invite_pending ? `<span class="badge warn" title="Expires ${esc(fmt.date(u.invite_expires))}">invited</span>`
+    : '<span class="badge ok">active</span>';
+  $("#ulist").innerHTML = `<table><thead><tr><th>User</th><th>Email</th><th>Role</th><th>Status</th><th>Created</th><th>Last login</th><th></th></tr></thead><tbody>
     ${users.map((u) => `<tr data-id="${u.id}">
       <td><b>${esc(u.username)}</b>${u.id === S.me.id ? ' <span class="badge info">you</span>' : ""}${u.must_change_password ? ' <span class="badge warn" title="Must change password at next login">pw change</span>' : ""}</td>
+      <td>${u.email ? `<span class="small">${esc(u.email)}</span>` : '<span class="muted small">—</span>'}</td>
       <td><select data-role ${u.id === S.me.id ? "disabled" : ""}>${["viewer", "operator", "admin"].map((r) => `<option ${r === u.role ? "selected" : ""}>${r}</option>`).join("")}</select></td>
-      <td>${u.is_active ? '<span class="badge ok">active</span>' : '<span class="badge neutral">disabled</span>'}</td>
-      <td>${esc(u.theme)}</td><td class="nowrap">${fmt.date(u.created_at)}</td><td class="nowrap">${fmt.date(u.last_login)}</td>
+      <td>${status(u)}</td>
+      <td class="nowrap">${fmt.date(u.created_at)}</td><td class="nowrap">${fmt.date(u.last_login)}</td>
       <td class="right nowrap">
+        ${u.invite_pending && u.last_login == null && u.email && u.is_active ? `<button class="sm" data-invite>Resend invite</button>` : ""}
+        <button class="sm" data-edit>Edit</button>
         <button class="sm" data-reset>Reset password</button>
         ${u.id === S.me.id ? "" : `<button class="sm" data-toggle>${u.is_active ? "Disable" : "Enable"}</button><button class="sm danger" data-del>Delete</button>`}
       </td></tr>`).join("")}</tbody></table>`;
@@ -799,7 +1172,15 @@ async function drawUsers() {
     sel.onchange = () => act({ role: sel.value }, `${u.username} is now ${sel.value}`);
     const tg = $("[data-toggle]", tr);
     if (tg) tg.onclick = () => act({ is_active: !u.is_active }, `${u.username} ${u.is_active ? "disabled" : "enabled"}`);
-    $("[data-reset]", tr).onclick = () => userForm(u);
+    $("[data-reset]", tr).onclick = () => resetPasswordForm(u);
+    $("[data-edit]", tr).onclick = () => editUserForm(u);
+    const inv = $("[data-invite]", tr);
+    if (inv) inv.onclick = async () => {
+      if (!(await confirmBox("Resend invitation", `Send a new invitation to <b>${esc(u.email)}</b>? The previous link stops working.`, "Send"))) return;
+      inv.disabled = true;
+      try { await api("POST", `/api/users/${id}/invite`); toast(`Email sent to ${u.email}`, "ok"); } catch (e) { toast(e.message, "error", 9000); }
+      drawUsers();
+    };
     const del = $("[data-del]", tr);
     if (del) del.onclick = async () => {
       if (!(await confirmBox("Delete user", `Permanently delete <b>${esc(u.username)}</b>?`, "Delete", true))) return;
@@ -808,27 +1189,119 @@ async function drawUsers() {
     };
   });
 }
-function userForm(u) {
+function editUserForm(u) {
   const m = modal({
-    title: u ? `Reset password — ${esc(u.username)}` : "Add user",
-    body: `<form id="uf">${u ? "" : `<label>Username</label><input type="text" id="un" required pattern="[A-Za-z0-9_.@\\-]+" maxlength="64" autocomplete="off">
-      <label>Role</label><select id="ur"><option>viewer</option><option>operator</option><option>admin</option></select>`}
-      ${passwordFields("u")}
+    title: `Edit user — ${esc(u.username)}`,
+    body: `<form id="ef"><label>Username</label><input type="text" id="eu" value="${esc(u.username)}" required pattern="[A-Za-z0-9_.@\\-]+" minlength="2" maxlength="64" autocomplete="off">
+      <div class="help">Used to sign in. Audit log entries keep the old name.</div>
+      <label>Email</label><input type="email" id="em" value="${esc(u.email || "")}" maxlength="254" placeholder="name@example.com">
+      <div class="help">Where invitations and password reset links are sent.</div><div id="eerr"></div>
+      <button type="submit" hidden></button></form>`,
+    foot: `<button data-no>Cancel</button><button class="primary" data-ok>Save</button>`,
+  });
+  m.el.querySelector("[data-no]").onclick = () => m.close();
+  const save = async () => {
+    if (!$("#ef", m.el).reportValidity()) return;
+    const body = {}, name = $("#eu", m.el).value.trim(), email = $("#em", m.el).value.trim();
+    if (name !== u.username) body.username = name;
+    if (email !== (u.email || "")) body.email = email;
+    if (!Object.keys(body).length) return m.close();
+    try {
+      await api("PATCH", `/api/users/${u.id}`, body);
+      m.close(); toast("User updated", "ok");
+      if (u.id === S.me.id) { S.me = await api("GET", "/api/me"); return renderUsers(); }
+      drawUsers();
+    } catch (e) { $("#eerr", m.el).innerHTML = `<div class="error-box">${esc(e.message)}</div>`; }
+  };
+  m.el.querySelector("[data-ok]").onclick = save;
+  $("#ef", m.el).onsubmit = (e) => { e.preventDefault(); save(); };
+}
+
+async function resetPasswordForm(u) {
+  let mail = { configured: false };
+  try { mail = await api("GET", "/api/admin/email"); } catch { /* not fatal */ }
+  const canEmail = mail.configured && u.email && u.is_active;
+  const why = !mail.configured ? `Set up <a href="#/email">email delivery</a> to send reset links.`
+    : !u.email ? "Add an email address (Edit) to send a reset link." : !u.is_active ? "Enable the user first." : "";
+  const m = modal({
+    title: `Reset password — ${esc(u.username)}`,
+    body: `<div class="seg" id="rmode"><button type="button" data-m="email" ${canEmail ? "" : "disabled"}>✉️ Email a reset link</button><button type="button" data-m="set">🔑 Set a temporary password</button></div>
+      ${why ? `<div class="help">${why}</div>` : ""}
+      <div id="remail" class="info-box mt">A link to choose a new password is sent to <b>${esc(u.email || "")}</b>. It works once and expires after ${esc(mail.invite_hours || 72)} hours. The current password keeps working until the link is used.</div>
+      <form id="rf" class="hidden">${passwordFields("u")}
       <label class="inline"><input type="checkbox" id="umc" checked> Require password change at next login</label>
-      <div id="uerr"></div></form>`,
-    foot: `<button data-no>Cancel</button><button class="primary" data-ok>${u ? "Reset password" : "Create user"}</button>`,
+      <div class="help">Setting a password signs ${esc(u.username)} out everywhere.</div></form>
+      <div id="uerr"></div>`,
+    foot: `<button data-no>Cancel</button><button class="primary" data-ok></button>`,
   });
   wireStrength("u");
+  let mode;
+  const setMode = (md) => {
+    mode = md;
+    $$("#rmode button", m.el).forEach((b) => b.classList.toggle("on", b.dataset.m === md));
+    $("#remail", m.el).classList.toggle("hidden", md !== "email");
+    $("#rf", m.el).classList.toggle("hidden", md !== "set");
+    m.el.querySelector("[data-ok]").textContent = md === "email" ? "Send reset link" : "Set password";
+  };
+  $$("#rmode button", m.el).forEach((b) => (b.onclick = () => { if (!b.disabled) setMode(b.dataset.m); }));
+  setMode(canEmail ? "email" : "set");
+  m.el.querySelector("[data-no]").onclick = () => m.close();
+  m.el.querySelector("[data-ok]").onclick = async () => {
+    const btn = m.el.querySelector("[data-ok]");
+    if (mode === "set") {
+      if (!$("#rf", m.el).reportValidity()) return;
+      if ($("#unp", m.el).value !== $("#unp2", m.el).value) { $("#uerr", m.el).innerHTML = `<div class="error-box">Passwords do not match</div>`; return; }
+    }
+    btn.disabled = true;
+    try {
+      if (mode === "email") await api("POST", `/api/users/${u.id}/invite`);
+      else await api("PATCH", `/api/users/${u.id}`, { password: $("#unp", m.el).value, must_change_password: $("#umc", m.el).checked });
+      m.close(); toast(mode === "email" ? `Reset link sent to ${u.email}` : "Password set", "ok"); drawUsers();
+    } catch (e) { $("#uerr", m.el).innerHTML = `<div class="error-box">${esc(e.message)}</div>`; btn.disabled = false; }
+  };
+}
+
+async function userForm(u) {
+  let mail = { configured: false };
+  if (!u) { try { mail = await api("GET", "/api/admin/email"); } catch { /* not fatal */ } }
+  const m = modal({
+    title: u ? `Set password — ${esc(u.username)}` : "Add user",
+    body: `<form id="uf">${u ? "" : `<label>Username</label><input type="text" id="un" required pattern="[A-Za-z0-9_.@\\-]+" maxlength="64" autocomplete="off">
+      <label>Email</label><input type="email" id="ue" maxlength="254" placeholder="name@example.com" autocomplete="off">
+      <label>Role</label><select id="ur"><option>viewer</option><option>operator</option><option>admin</option></select>
+      <div class="seg mt" id="umode"><button type="button" data-m="invite" class="${mail.configured ? "on" : ""}" ${mail.configured ? "" : "disabled"}>✉️ Email an invitation</button><button type="button" data-m="password" class="${mail.configured ? "" : "on"}">🔑 Set a password now</button></div>
+      <div class="help">${mail.configured ? "" : `Invitations need <a href="#/email">email delivery</a> to be set up first.`}</div>`}
+      <div id="upw">${passwordFields("u")}
+      <label class="inline"><input type="checkbox" id="umc" checked> Require password change at next login</label></div>
+      <div id="uinv" class="info-box hidden">The user gets an email with a link to choose their own password. The link works once and expires after ${esc(mail.invite_hours || 72)} hours.</div>
+      <div id="uerr"></div></form>`,
+    foot: `<button data-no>Cancel</button><button class="primary" data-ok>${u ? "Set password" : "Create user"}</button>`,
+  });
+  wireStrength("u");
+  let mode = u || !mail.configured ? "password" : "invite";
+  const setMode = (md) => {
+    mode = md;
+    $$("#umode button", m.el).forEach((b) => b.classList.toggle("on", b.dataset.m === md));
+    $("#upw", m.el).classList.toggle("hidden", md === "invite");
+    $("#uinv", m.el).classList.toggle("hidden", md !== "invite");
+    $$("#upw input[type=password]", m.el).forEach((i) => (i.required = md !== "invite"));
+    if ($("#ue", m.el)) $("#ue", m.el).required = md === "invite";
+    m.el.querySelector("[data-ok]").textContent = u ? "Set password" : md === "invite" ? "Create and send invitation" : "Create user";
+  };
+  $$("#umode button", m.el).forEach((b) => (b.onclick = () => { if (!b.disabled) setMode(b.dataset.m); }));
+  setMode(mode);
   m.el.querySelector("[data-no]").onclick = () => m.close();
   m.el.querySelector("[data-ok]").onclick = async () => {
     const f = $("#uf", m.el);
     if (!f.reportValidity()) return;
-    if ($("#unp", m.el).value !== $("#unp2", m.el).value) { $("#uerr", m.el).innerHTML = `<div class="error-box">Passwords do not match</div>`; return; }
+    if (mode === "password" && $("#unp", m.el).value !== $("#unp2", m.el).value) { $("#uerr", m.el).innerHTML = `<div class="error-box">Passwords do not match</div>`; return; }
+    const btn = m.el.querySelector("[data-ok]"); btn.disabled = true;
     try {
       if (u) await api("PATCH", `/api/users/${u.id}`, { password: $("#unp", m.el).value, must_change_password: $("#umc", m.el).checked });
-      else await api("POST", "/api/users", { username: $("#un", m.el).value.trim(), role: $("#ur", m.el).value, password: $("#unp", m.el).value, must_change_password: $("#umc", m.el).checked });
-      m.close(); toast(u ? "Password reset" : "User created", "ok"); drawUsers();
-    } catch (e) { $("#uerr", m.el).innerHTML = `<div class="error-box">${esc(e.message)}</div>`; }
+      else await api("POST", "/api/users", { username: $("#un", m.el).value.trim(), email: $("#ue", m.el).value.trim() || null, role: $("#ur", m.el).value,
+        ...(mode === "invite" ? { send_invite: true } : { password: $("#unp", m.el).value, must_change_password: $("#umc", m.el).checked }) });
+      m.close(); toast(u ? "Password set" : mode === "invite" ? `Invitation sent to ${$("#ue", m.el).value.trim()}` : "User created", "ok"); drawUsers();
+    } catch (e) { $("#uerr", m.el).innerHTML = `<div class="error-box">${esc(e.message)}</div>`; btn.disabled = false; }
   };
 }
 
@@ -844,17 +1317,234 @@ async function renderAudit() {
       <td>${esc(r.detail)}</td><td class="mono small">${esc(r.ip)}</td></tr>`).join("")}</tbody></table>`;
 }
 
+// ---------------------------------------------------------------- certificates (HTTPS for this UI)
+function readFileAs(file, how) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(how === "b64" ? String(r.result).split(",")[1] : r.result);
+    r.onerror = () => reject(new Error("Could not read the file"));
+    how === "b64" ? r.readAsDataURL(file) : r.readAsText(file);
+  });
+}
+function downloadText(name, text) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], { type: "application/x-pem-file" }));
+  a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function certDetails(info) {
+  const days = info.days_left;
+  const exp = days < 0 ? `<span class="badge error">expired</span>` : days <= 14 ? `<span class="badge error">${days} days left</span>`
+    : days <= 30 ? `<span class="badge warn">${days} days left</span>` : `<span class="badge ok">${days} days left</span>`;
+  const rows = [
+    ["Subject", `<span class="mono">${esc(info.subject)}</span>`],
+    ["Host names", info.names.length ? info.names.map((n) => `<span class="badge neutral mono">${esc(n)}</span>`).join(" ") : `<span class="muted">none (browsers will reject it)</span>`],
+    ["Issuer", `<span class="mono">${esc(info.issuer)}</span>${info.self_signed ? ` <span class="badge warn">self-signed</span>` : ""}`],
+    ["Valid", `${fmt.date(info.not_before)} → ${fmt.date(info.not_after)} ${exp}`],
+    ["Key", esc(info.key)],
+    ["Chain", info.chain.length ? info.chain.map((c) => `<div class="mono small">↳ ${esc(c.subject)}</div>`).join("") : `<span class="muted">leaf only</span>`],
+    ["SHA-256", `<span class="mono small" style="overflow-wrap:anywhere">${esc(info.sha256.match(/../g).join(":").toUpperCase())}</span>`],
+  ];
+  return `<table class="kv cert-kv"><tbody>${rows.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("")}</tbody></table>`;
+}
+
+async function renderCertificates() {
+  await loadClusters();
+  shell(`<div class="page-head"><div class="grow"><h1>Certificates</h1>
+      <div class="sub">The TLS certificate this web UI uses for HTTPS. Changes take effect immediately, without a restart.</div></div></div>
+    <div class="grid g2" style="align-items:start">
+      <div class="card" id="cert-status">Loading…</div>
+      <div class="card" id="cert-install"></div>
+    </div>`, "certs");
+  const st = await api("GET", "/api/admin/certificate");
+  drawCertStatus(st);
+  drawCertInstall(st);
+}
+
+function drawCertStatus(st) {
+  const rt = st.runtime, el = $("#cert-status");
+  const httpsUrl = `https://${location.hostname}${rt.https_public_port === 443 ? "" : ":" + (rt.https_public_port || 8443)}/`;
+  const onHttps = location.protocol === "https:";
+  let banner;
+  if (!rt.managed) banner = `<div class="warn-box">This server was started without its HTTPS launcher (<span class="mono">python -m app.serve</span>), so certificates are stored but not served. The Docker image uses the launcher.</div>`;
+  else if (rt.https_running) banner = `<div class="ok-box">🔒 HTTPS is on: <a href="${esc(httpsUrl)}">${esc(httpsUrl)}</a> (container port ${rt.https_port})${onHttps ? " — you are using it now." : ""}</div>`;
+  else banner = `<div class="info-box">HTTPS is off. Install a certificate to serve this UI over HTTPS on port ${rt.https_public_port || 8443}.</div>`;
+  el.innerHTML = `<h2>Current certificate</h2>${banner}
+    ${st.installed ? `${certDetails(st.info)}
+      <div class="small muted mt">Installed from: ${esc(st.source || "–")}</div>
+      <div class="cert-redirect mt">
+        <label class="row" style="gap:8px"><input type="checkbox" id="cert-redir" ${st.redirect_http ? "checked" : ""} ${!rt.https_running || (!onHttps && !st.redirect_http) ? "disabled" : ""}>
+          <b>Redirect HTTP to HTTPS</b></label>
+        <div class="small muted">${onHttps || st.redirect_http ? "Visitors using the plain HTTP address are sent to HTTPS. The container health check (<span class=\"mono\">/healthz</span>) stays on HTTP."
+          : `To turn this on, first open this page over HTTPS (<a href="${esc(httpsUrl)}#/certificates">${esc(httpsUrl)}</a>) so you know it works for you.`}</div>
+      </div>
+      <div class="row mt"><button id="cert-dl">⬇ Download certificate</button><span class="grow"></span><button class="danger" id="cert-del">Remove</button></div>`
+    : `<div class="muted">No certificate installed.</div>`}`;
+  if (!st.installed) return;
+  $("#cert-dl").onclick = () => downloadText(`${(st.info.common_name || "rcm").replace(/[^\w.-]+/g, "_")}.crt`, st.cert_pem);
+  $("#cert-del").onclick = async () => {
+    if (!(await confirmBox("Remove certificate", `Stop serving HTTPS and delete the stored certificate and private key?${location.protocol === "https:" ? "<br><br><b>You are connected over HTTPS: this page will stop working. Reconnect over HTTP.</b>" : ""}`, "Remove", true))) return;
+    try { const r = await api("DELETE", "/api/admin/certificate"); toast("Certificate removed; HTTPS is off", "ok"); drawCertStatus(r); drawCertInstall(r); }
+    catch (e) { toast(e.message, "error"); }
+  };
+  const redir = $("#cert-redir");
+  redir.onchange = async () => {
+    try { const r = await api("PATCH", "/api/admin/certificate", { redirect_http: redir.checked }); toast(redir.checked ? "HTTP now redirects to HTTPS" : "HTTP redirect turned off", "ok"); drawCertStatus(r); }
+    catch (e) { redir.checked = !redir.checked; toast(e.message, "error", 8000); }
+  };
+}
+
+function drawCertInstall(st) {
+  const el = $("#cert-install");
+  const mode = (S.certMode ||= "pem");
+  el.innerHTML = `<h2>${st.installed ? "Replace certificate" : "Install a certificate"}</h2>
+    <div class="seg mb" id="cert-mode">${[["pem", "Paste or upload PEM"], ["pfx", "PKCS#12 (.pfx / .p12)"], ["self", "Generate self-signed"]]
+      .map(([k, l]) => `<button data-m="${k}" class="${mode === k ? "on" : ""}">${l}</button>`).join("")}</div>
+    <form id="cert-form" autocomplete="off">
+    ${mode === "pem" ? `
+      <label>Certificate <span class="muted small">— server certificate first, then any intermediate certificates</span></label>
+      <textarea id="c-cert" class="mono" rows="7" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----&#10;…&#10;-----END CERTIFICATE-----"></textarea>
+      <div class="row small mb"><label class="filebtn">Load file…<input type="file" id="c-cert-f" accept=".pem,.crt,.cer,.txt" hidden></label></div>
+      <label>Private key</label>
+      <textarea id="c-key" class="mono" rows="5" spellcheck="false" placeholder="-----BEGIN PRIVATE KEY-----&#10;…&#10;-----END PRIVATE KEY-----"></textarea>
+      <div class="row small mb"><label class="filebtn">Load file…<input type="file" id="c-key-f" accept=".pem,.key,.txt" hidden></label></div>
+      <label>Key passphrase <span class="muted small">(only if the key is encrypted)</span></label>
+      <input type="password" id="c-pass" autocomplete="new-password">`
+    : mode === "pfx" ? `
+      <label>PKCS#12 file</label><input type="file" id="c-pfx" accept=".pfx,.p12">
+      <label class="mt">File password</label><input type="password" id="c-pass" autocomplete="new-password">`
+    : `
+      <label>Host names and IP addresses <span class="muted small">— one per line; the first becomes the common name</span></label>
+      <textarea id="c-names" class="mono" rows="4" spellcheck="false">${esc([location.hostname, "localhost"].filter((v, i, a) => a.indexOf(v) === i).join("\n"))}</textarea>
+      <label class="mt">Valid for (days)</label><input type="number" id="c-days" value="365" min="1" max="825">
+      <div class="warn-box">Browsers show a warning for self-signed certificates until you trust them. Use a certificate from your CA for production.</div>`}
+    <div id="cert-check"></div>
+    <div class="row mt">${mode === "self" ? "" : `<button type="button" id="cert-validate">Check</button>`}<span class="grow"></span>
+      <button class="primary" type="submit">${mode === "self" ? "Generate and install" : st.installed ? "Replace certificate" : "Install certificate"}</button></div>
+    <div class="small muted mt">The private key is stored encrypted in the database and is never shown again.</div>
+    </form>`;
+  $$("#cert-mode button").forEach((b) => (b.onclick = () => { S.certMode = b.dataset.m; drawCertInstall(st); }));
+  const loadInto = (input, target) => { if (input) input.onchange = async () => { if (input.files[0]) $(target).value = await readFileAs(input.files[0], "text"); }; };
+  loadInto($("#c-cert-f"), "#c-cert");
+  loadInto($("#c-key-f"), "#c-key");
+  const payload = async (checkOnly) => {
+    if (mode === "pfx") {
+      const f = $("#c-pfx").files[0];
+      if (!f) throw new Error("Choose a .pfx or .p12 file");
+      return { pkcs12_b64: await readFileAs(f, "b64"), passphrase: $("#c-pass").value || null, check_only: checkOnly };
+    }
+    return { cert_pem: $("#c-cert").value, key_pem: $("#c-key").value, passphrase: $("#c-pass").value || null, check_only: checkOnly };
+  };
+  if ($("#cert-validate")) $("#cert-validate").onclick = async () => {
+    try { const r = await api("PUT", "/api/admin/certificate", await payload(true)); $("#cert-check").innerHTML = `<div class="ok-box">✓ Certificate and key are valid and match.</div>${certDetails(r.info)}`; }
+    catch (e) { $("#cert-check").innerHTML = `<div class="error-box">${esc(e.message)}</div>`; }
+  };
+  $("#cert-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const btn = $("#cert-form button[type=submit]"); btn.disabled = true;
+    try {
+      const r = mode === "self"
+        ? await api("POST", "/api/admin/certificate/self-signed", { names: $("#c-names").value.split(/[\s,]+/).filter(Boolean), days: +$("#c-days").value })
+        : await api("PUT", "/api/admin/certificate", await payload(false));
+      toast(r.runtime.https_running ? "Certificate installed: HTTPS is on" : "Certificate saved", "ok");
+      drawCertStatus(r); drawCertInstall(r);
+    } catch (err) { $("#cert-check").innerHTML = `<div class="error-box">${esc(err.message)}</div>`; }
+    finally { btn.disabled = false; }
+  };
+}
+
+// ---------------------------------------------------------------- email delivery (SMTP)
+async function renderEmail() {
+  await loadClusters();
+  shell(`<div class="page-head"><div class="grow"><h1>Email delivery</h1>
+      <div class="sub">The SMTP server used to send user invitations and password links.</div></div><span id="mstate"></span></div>
+    <div class="grid g2" style="align-items:start">
+      <div class="card"><form id="mf" autocomplete="off"></form></div>
+      <div class="card" id="mtest"></div>
+    </div>`, "email");
+  const cfg = await api("GET", "/api/admin/email");
+  drawEmail(cfg);
+}
+
+function drawEmail(cfg) {
+  $("#mstate").innerHTML = cfg.configured ? '<span class="badge ok">Enabled</span>' : cfg.enabled ? '<span class="badge warn">Incomplete</span>' : '<span class="badge neutral">Off</span>';
+  const PORTS = { starttls: 587, tls: 465, none: 25 };
+  $("#mf").innerHTML = `<h2>SMTP server</h2>
+    <label class="inline"><input type="checkbox" id="m-en" ${cfg.enabled ? "checked" : ""}> <b>Send email from this server</b></label>
+    <div class="grid" style="grid-template-columns:minmax(0,1fr) 110px;gap:10px">
+      <div><label>Server</label><input type="text" id="m-host" value="${esc(cfg.host)}" placeholder="smtp.example.com"></div>
+      <div><label>Port</label><input type="number" id="m-port" value="${esc(cfg.port)}" min="1" max="65535"></div>
+    </div>
+    <label>Connection security</label>
+    <select id="m-sec"><option value="starttls">STARTTLS (usually port 587)</option><option value="tls">TLS / SSL (usually port 465)</option><option value="none">None (not recommended)</option></select>
+    <label class="inline"><input type="checkbox" id="m-ver" ${cfg.verify_tls ? "checked" : ""}> Verify the server's certificate</label>
+    <h3 class="mt">Sign-in <span class="muted small">(leave empty if the server does not need it)</span></h3>
+    <label>Username</label><input type="text" id="m-user" value="${esc(cfg.username)}" autocomplete="off">
+    <label>Password</label><input type="password" id="m-pass" autocomplete="new-password" placeholder="${cfg.password_set ? "•••••••• stored — leave empty to keep" : ""}">
+    ${cfg.password_set ? `<label class="inline small"><input type="checkbox" id="m-clear"> Remove the stored password</label>` : ""}
+    <h3 class="mt">Messages</h3>
+    <div class="grid g2" style="gap:10px">
+      <div><label>From address</label><input type="email" id="m-from" value="${esc(cfg.from_address)}" placeholder="redis-admin@example.com"></div>
+      <div><label>From name</label><input type="text" id="m-name" value="${esc(cfg.from_name)}"></div>
+    </div>
+    <label>Web UI address used in links</label><input type="text" id="m-base" value="${esc(cfg.base_url)}" placeholder="${esc(location.origin)}">
+    <div class="help">How people reach this UI, e.g. <span class="mono">https://redis-admin.example.com</span>. Empty: the address you are using when you send the email.</div>
+    <label>Invitation links expire after (hours)</label><input type="number" id="m-hours" value="${esc(cfg.invite_hours)}" min="1" max="720" style="width:120px">
+    <div id="merr"></div>
+    <div class="row mt"><span class="grow"></span><button class="primary" type="submit">Save</button></div>`;
+  $("#m-sec").value = cfg.security;
+  $("#m-sec").onchange = () => { const p = $("#m-port"); if (Object.values(PORTS).includes(+p.value)) p.value = PORTS[$("#m-sec").value]; };
+  $("#mf").onsubmit = async (e) => {
+    e.preventDefault();
+    const pass = $("#m-pass").value;
+    const body = { enabled: $("#m-en").checked, host: $("#m-host").value.trim(), port: +$("#m-port").value, security: $("#m-sec").value,
+      verify_tls: $("#m-ver").checked, username: $("#m-user").value.trim(), from_address: $("#m-from").value.trim(), from_name: $("#m-name").value.trim(),
+      base_url: $("#m-base").value.trim(), invite_hours: +$("#m-hours").value,
+      password: $("#m-clear")?.checked ? "" : pass ? pass : null };
+    try { const r = await api("PUT", "/api/admin/email", body); toast("Email settings saved", "ok"); drawEmail(r); }
+    catch (err) { $("#merr").innerHTML = `<div class="error-box">${esc(err.message)}</div>`; }
+  };
+  $("#mtest").innerHTML = `<h2>Send a test email</h2>
+    <p class="muted small">Save your settings first. The test uses the saved settings.</p>
+    <form id="mt"><label>Send to</label><input type="email" id="mt-to" value="${esc(S.me.email || "")}" required placeholder="you@example.com">
+    <div id="mterr"></div>
+    <div class="row mt"><span class="grow"></span><button type="submit" ${cfg.configured ? "" : "disabled"}>Send test email</button></div></form>
+    ${cfg.configured ? "" : `<div class="help">Turn on email delivery and enter a server and sender address to send a test.</div>`}`;
+  $("#mt").onsubmit = async (e) => {
+    e.preventDefault();
+    const btn = $("#mt button"); btn.disabled = true; $("#mterr").innerHTML = `<div class="muted small mt">Sending…</div>`;
+    try { await api("POST", "/api/admin/email/test", { to: $("#mt-to").value.trim() }); $("#mterr").innerHTML = `<div class="ok-box">✓ Sent. Check the inbox of ${esc($("#mt-to").value.trim())}.</div>`; }
+    catch (err) { $("#mterr").innerHTML = `<div class="error-box">${esc(err.message)}</div>`; }
+    finally { btn.disabled = false; }
+  };
+}
+
 // ---------------------------------------------------------------- account
 async function renderAccount() {
   await loadClusters();
-  shell(`<div class="page-head"><div class="grow"><h1>Account</h1><div class="sub">Signed in as <b>${esc(S.me.username)}</b> (${esc(S.me.role)}) · database: ${esc(S.me.db_backend || "")}</div></div></div>
-    <div class="grid g2">
+  shell(`<div class="page-head"><div class="grow"><h1>My settings</h1><div class="sub">Signed in as <b>${esc(S.me.username)}</b> (${esc(S.me.role)}) · database: ${esc(S.me.db_backend || "")}</div></div></div>
+    <div class="grid g2" style="align-items:start">
+      <div class="stack">
+      <div class="card"><h2>Profile</h2><form id="mef"><label>Username</label><input type="text" value="${esc(S.me.username)}" readonly>
+        <div class="help">${can("admin") ? "Rename accounts, yours included, from Users." : "Ask an administrator to change your username."}</div>
+        <label>Email</label><input type="email" id="me-email" value="${esc(S.me.email || "")}" maxlength="254" placeholder="name@example.com">
+        <div class="help">Used for password reset links.</div><div id="meerr"></div>
+        <div class="row mt"><span class="grow"></span><button class="primary" type="submit">Save</button></div></form></div>
       <div class="card"><h2>Appearance</h2><p class="muted">Your theme is saved to your account and follows you to any browser.</p>${themeSeg(S.me.theme || "system")}</div>
+      </div>
       <div class="card"><h2>Change password</h2><form id="pf"><label>Current password</label><input type="password" id="cp" autocomplete="current-password" required>
         ${passwordFields()}<div id="perr"></div><button class="primary mt" type="submit">Update password</button>
         <div class="help">Changing your password signs out your other sessions.</div></form></div>
     </div>`, "account");
   wireStrength();
+  $("#mef").onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      S.me = { ...S.me, ...(await api("PATCH", "/api/me", { email: $("#me-email").value.trim() })) };
+      $("#meerr").innerHTML = `<div class="ok-box">Saved.</div>`;
+    } catch (err) { $("#meerr").innerHTML = `<div class="error-box">${esc(err.message)}</div>`; }
+  };
   $("#pf").onsubmit = async (e) => {
     e.preventDefault();
     if ($("#np").value !== $("#np2").value) { $("#perr").innerHTML = `<div class="error-box">Passwords do not match</div>`; return; }

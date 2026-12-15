@@ -14,15 +14,17 @@
 
 name: redis-cluster-manager
 
+# Each demo node starts from /data/redis.conf (empty at first) so that
+# CONFIG REWRITE from the Configuration page has a file to write to.
 x-redis-node: &redis-node
   image: redis:7.4-alpine
   profiles: ["demo"]
   restart: unless-stopped
   command: >
-    redis-server --port 6379 --cluster-enabled yes --cluster-config-file nodes.conf
+    sh -c 'touch /data/redis.conf && exec docker-entrypoint.sh redis-server /data/redis.conf --port 6379 --cluster-enabled yes --cluster-config-file nodes.conf
     --cluster-node-timeout 5000 --appendonly yes --protected-mode no
     --requirepass ${DEMO_REDIS_PASSWORD:-DemoClusterPass1!} --masterauth ${DEMO_REDIS_PASSWORD:-DemoClusterPass1!}
-    --latency-monitor-threshold 25 --slowlog-log-slower-than 5000
+    --latency-monitor-threshold 25 --slowlog-log-slower-than 5000'
 
 x-redis-tls-node: &redis-tls-node
   image: redis:7.4-alpine
@@ -32,11 +34,11 @@ x-redis-tls-node: &redis-tls-node
     demo-certs: { condition: service_completed_successfully }
   volumes: ["demo-certs:/certs:ro"]
   command: >
-    redis-server --port 0 --tls-port 6379 --cluster-enabled yes --cluster-config-file nodes.conf
+    sh -c 'touch /data/redis.conf && exec docker-entrypoint.sh redis-server /data/redis.conf --port 0 --tls-port 6379 --cluster-enabled yes --cluster-config-file nodes.conf
     --cluster-node-timeout 5000 --appendonly yes --protected-mode no
     --tls-cert-file /certs/redis.crt --tls-key-file /certs/redis.key --tls-ca-cert-file /certs/ca.crt
     --tls-cluster yes --tls-replication yes --tls-auth-clients optional
-    --requirepass ${DEMO_REDIS_PASSWORD:-DemoClusterPass1!} --masterauth ${DEMO_REDIS_PASSWORD:-DemoClusterPass1!}
+    --requirepass ${DEMO_REDIS_PASSWORD:-DemoClusterPass1!} --masterauth ${DEMO_REDIS_PASSWORD:-DemoClusterPass1!}'
 
 services:
   db:
@@ -71,7 +73,9 @@ services:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
       POLL_INTERVAL: ${POLL_INTERVAL:-2}
-    ports: ["${WEBUI_PORT:-8080}:8080"]
+      HTTPS_PUBLIC_PORT: ${WEBUI_HTTPS_PORT:-8443}  # used for HTTP -> HTTPS redirects
+    # 8443 serves HTTPS once a certificate is installed under Administration > Certificates.
+    ports: ["${WEBUI_PORT:-8080}:8080", "${WEBUI_HTTPS_PORT:-8443}:8443"]
     networks: [backend, redisnet]
 
   # ---------------------------------------------------------------- demo: plain cluster

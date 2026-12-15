@@ -103,3 +103,34 @@ def test_postgres_url_from_parts_escapes_password():
 
 def test_database_url_overrides_everything():
     assert _settings(DATABASE_URL="sqlite:///:memory:", DB_BACKEND="postgres").database_url() == "sqlite:///:memory:"
+
+
+def test_upgrade_adds_new_nullable_columns(tmp_path, monkeypatch):
+    """Databases created by older versions get new columns (users.email etc.) on startup."""
+    from sqlalchemy import create_engine, inspect, text
+    from app import db as dbmod
+    eng = create_engine(f"sqlite:///{tmp_path / 'old.db'}")
+    with eng.begin() as c:
+        c.execute(text("CREATE TABLE users (id INTEGER PRIMARY KEY, username VARCHAR(64), password_hash VARCHAR(255), "
+                       "role VARCHAR(16), theme VARCHAR(8), is_active BOOLEAN, token_version INTEGER, "
+                       "must_change_password BOOLEAN, created_at DATETIME, last_login DATETIME)"))
+        c.execute(text("INSERT INTO users (username, password_hash, role) VALUES ('old', 'x', 'admin')"))
+    monkeypatch.setattr(dbmod, "engine", eng)
+    dbmod.init_db()
+    cols = {c["name"] for c in inspect(eng).get_columns("users")}
+    assert {"email", "invite_token_hash", "invite_expires"} <= cols
+    assert inspect(eng).has_table("app_settings")
+    with eng.connect() as c:
+        assert c.execute(text("SELECT username, email FROM users")).all() == [("old", None)]
+    dbmod.init_db()  # idempotent
+
+
+def test_settings_store(client):
+    from app.db import SessionLocal, get_setting, put_setting
+    with SessionLocal() as db:
+        assert get_setting(db, "k", {"d": 1}) == {"d": 1}
+        put_setting(db, "k", {"a": [1, 2]}, "me")
+        put_setting(db, "k", {"a": 3}, "me")
+        assert get_setting(db, "k") == {"a": 3}
+        put_setting(db, "k", None)
+        assert get_setting(db, "k") is None

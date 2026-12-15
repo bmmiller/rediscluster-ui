@@ -280,6 +280,7 @@ class ClusterMonitor:
     def __init__(self, cfg: ConnConfig):
         self.cfg = cfg
         self.clients: dict[str, aioredis.Redis] = {}
+        self.raw_clients: dict[str, aioredis.Redis] = {}
         self.state: dict = {"status": "pending", "nodes": [], "error": None}
         self.prev_metrics: dict[str, dict] = {}
         self.history: dict[str, deque] = {}
@@ -298,13 +299,26 @@ class ClusterMonitor:
             self.clients[key] = c
         return c
 
+    def raw_client(self, host: str, port: int) -> aioredis.Redis:
+        """Client for the console and explorer: bytes in, bytes out, no reply post-processing."""
+        key = f"{host}:{port}"
+        c = self.raw_clients.get(key)
+        if c is None:
+            kw = self.cfg.client_kwargs()
+            kw["decode_responses"] = False
+            c = aioredis.Redis(host=host, port=port, **kw)
+            c.response_callbacks.clear()
+            self.raw_clients[key] = c
+        return c
+
     async def close(self):
-        for c in self.clients.values():
+        for c in [*self.clients.values(), *self.raw_clients.values()]:
             try:
                 await c.aclose()
             except Exception:
                 pass
         self.clients.clear()
+        self.raw_clients.clear()
         self.cfg.cleanup()
 
     def _candidates(self) -> list[tuple[str, int]]:
@@ -386,10 +400,10 @@ class ClusterMonitor:
 
             # Drop clients for nodes that left the cluster
             keep = {f"{n['addr_host']}:{n['addr_port']}" for n in nodes}
-            for k in list(self.clients):
-                if k not in keep and k != f"{self.cfg.seed_host}:{self.cfg.seed_port}":
-                    c = self.clients.pop(k)
-                    asyncio.create_task(c.aclose())
+            for pool in (self.clients, self.raw_clients):
+                for k in list(pool):
+                    if k not in keep and k != f"{self.cfg.seed_host}:{self.cfg.seed_port}":
+                        asyncio.create_task(pool.pop(k).aclose())
 
             self.state = self._build_state(nodes, cinfo, via, now)
             self._append_history(nodes, now)

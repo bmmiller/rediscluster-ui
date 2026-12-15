@@ -114,9 +114,11 @@ def create_session_token(user: User) -> str:
     return jwt.encode(payload, _signing_key(), algorithm="HS256")
 
 
-def set_session_cookie(response, token: str) -> None:
+def set_session_cookie(response, token: str, request=None) -> None:
+    """Secure cookie when COOKIE_SECURE is set, or automatically when the request came over HTTPS."""
+    https = request is not None and request.url.scheme == "https"
     response.set_cookie(
-        COOKIE_NAME, token, httponly=True, secure=settings.COOKIE_SECURE,
+        COOKIE_NAME, token, httponly=True, secure=settings.COOKIE_SECURE or https,
         samesite="strict", max_age=settings.SESSION_HOURS * 3600, path="/",
     )
 

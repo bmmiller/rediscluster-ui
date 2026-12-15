@@ -26,9 +26,9 @@ jobs:
           git checkout -q --detach "$GITHUB_SHA"
           git log -1 --format='Checked out %H (%s)'
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
           cache: pip
           cache-dependency-path: requirements*.txt
 
@@ -40,6 +40,9 @@ jobs:
 
       - name: Run tests (SQLite)
         run: pytest
+
+      - name: Check frontend JavaScript syntax
+        run: for f in app/static/*.js; do node --check "$f"; done
 
       - name: Preview changelog
         run: |
@@ -62,9 +65,9 @@ jobs:
             "+refs/heads/*:refs/remotes/origin/*" "+$GITHUB_REF:refs/remotes/origin/__ref"
           git checkout -q --detach "$GITHUB_SHA"
           git log -1 --format='Checked out %H (%s)'
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
       - name: Build image (not pushed)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: false

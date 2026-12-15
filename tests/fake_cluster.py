@@ -4,6 +4,7 @@ Implements just the commands the monitor uses: CLUSTER NODES, CLUSTER INFO,
 INFO and CLUSTER FAILOVER, with per-node up/down switches.
 """
 from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import ResponseError
 
 SLOT_RANGES = [(0, 5460), (5461, 10922), (10923, 16383)]
 
@@ -21,6 +22,12 @@ class FakeCluster:
                                "fail": False, "down": False, "link": "up", "offset": 1000 + i})
         self.failover_calls = []
         self.promote_on_failover = True
+        for n in self.nodes:
+            n["config"] = {"maxmemory": "0", "maxmemory-policy": "noeviction", "timeout": "0", "port": str(port),
+                           "requirepass": "s3cret", "masterauth": "s3cret", "daemonize": "no",
+                           "cluster-node-timeout": "15000", "some-new-setting": "x",
+                           "slowlog-log-slower-than": "10000"}
+        self.rewrites = []
 
     def by_addr(self, addr):
         return next(n for n in self.nodes if f"{n['host']}:{n['port']}" == addr)
@@ -122,6 +129,21 @@ class FakeClient:
             return "OK"
         if cmd == ("INFO", "EVERYTHING"):
             return self.cluster.info(n)
+        if cmd[:2] == ("CONFIG", "GET"):
+            pat = args[2]
+            items = n["config"].items() if pat == "*" else [(k, v) for k, v in n["config"].items() if k == pat]
+            return dict(items)
+        if cmd[:2] == ("CONFIG", "SET"):
+            name, value = args[2], args[3]
+            if name not in n["config"]:
+                raise ResponseError(f"ERR Unknown option or number of arguments for CONFIG SET - '{name}'")
+            if name == "maxmemory" and not str(value).isdigit():
+                raise ResponseError("ERR CONFIG SET failed (possibly related to argument 'maxmemory') - argument must be a memory value")
+            n["config"][name] = str(value)
+            return "OK"
+        if cmd == ("CONFIG", "REWRITE"):
+            self.cluster.rewrites.append(self.addr)
+            return "OK"
         raise NotImplementedError(cmd)
 
     async def info(self, section=None):
@@ -129,3 +151,168 @@ class FakeClient:
 
     async def aclose(self):
         pass
+
+
+# ---------------------------------------------------------------- keyspace for the console / explorer
+import fnmatch  # noqa: E402
+
+from redis.crc import key_slot  # noqa: E402
+from redis.exceptions import MovedError, ResponseError  # noqa: E402
+
+KEYLESS = {"PING", "DBSIZE", "INFO", "CLUSTER", "FLUSHALL", "CONFIG", "SCAN", "ECHO", "ROLE", "TIME"}
+
+
+def _b(x):
+    return x if isinstance(x, bytes) else str(x).encode()
+
+
+class FakeKeyspace:
+    """Keys live on the master that owns their slot; other nodes answer MOVED."""
+
+    def __init__(self, cluster):
+        self.cluster = cluster
+        self.data: dict[bytes, tuple[str, object]] = {}
+        self.ttl: dict[bytes, int] = {}
+        self.calls: list[tuple[str, tuple]] = []
+
+    def owner(self, key):
+        slot = key_slot(key)
+        return next(n for n in self.cluster.nodes
+                    if n["role"] == "master" and n["slots"][0] <= slot <= n["slots"][1])
+
+    def client(self, host, port):
+        return FakeRawClient(self, f"{host}:{port}")
+
+
+class FakePipeline:
+    def __init__(self, client):
+        self.client, self.queue = client, []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+    def execute_command(self, *args):
+        self.queue.append(args)
+
+    async def execute(self, raise_on_error=True):
+        out = []
+        for args in self.queue:
+            try:
+                out.append(await self.client.execute_command(*args))
+            except ResponseError as e:
+                if raise_on_error:
+                    raise
+                out.append(e)
+        return out
+
+
+class FakeRawClient:
+    def __init__(self, ks, addr):
+        self.ks, self.addr = ks, addr
+
+    def pipeline(self, transaction=False):
+        return FakePipeline(self)
+
+    def _here(self, key):
+        owner = self.ks.owner(key)
+        if f"{owner['host']}:{owner['port']}" != self.addr:
+            raise MovedError(f"{key_slot(key)} {owner['host']}:{owner['port']}")
+
+    def _mine(self):
+        return sorted(k for k in self.ks.data if f"{self.ks.owner(k)['host']}:{self.ks.owner(k)['port']}" == self.addr)
+
+    async def execute_command(self, *args):
+        n = self.ks.cluster.by_addr(self.addr)
+        if n["down"]:
+            raise RedisConnectionError(f"Error connecting to {self.addr}")
+        cmd = _b(args[0]).decode().upper()
+        a = [_b(x) for x in args[1:]]
+        self.ks.calls.append((self.addr, (cmd, *a)))
+        d = self.ks.data
+        if cmd == "COMMAND" and a[0].upper() == b"GETKEYS":
+            sub = a[1].decode().upper()
+            if sub in KEYLESS:
+                raise ResponseError("The command has no key arguments")
+            if sub == "MSET":
+                return a[2::2]
+            return [a[2]]
+        if cmd == "PING":
+            return b"PONG"
+        if cmd == "DBSIZE":
+            return len(self._mine())
+        if cmd == "INFO":
+            return b"# Server\r\nredis_version:7.4.1\r\n"
+        if cmd == "FLUSHALL":
+            for k in self._mine():
+                del d[k]
+            return b"OK"
+        if cmd == "SCAN":
+            cur = int(a[0])
+            opts = {a[i].upper(): a[i + 1] for i in range(1, len(a) - 1, 2)}
+            count = int(opts.get(b"COUNT", 10))
+            keys = self._mine()
+            batch = keys[cur:cur + count]
+            nxt = cur + count if cur + count < len(keys) else 0
+            pat = opts.get(b"MATCH", b"*")
+            batch = [k for k in batch if fnmatch.fnmatchcase(k.decode("latin-1"), pat.decode("latin-1"))]
+            if b"TYPE" in opts:
+                batch = [k for k in batch if d[k][0] == opts[b"TYPE"].decode()]
+            return [str(nxt).encode(), batch]
+        if cmd in KEYLESS:
+            raise ResponseError(f"unsupported in fake: {cmd}")
+        key = a[1] if cmd in ("OBJECT", "MEMORY") else a[0]  # OBJECT ENCODING key, MEMORY USAGE key
+        self._here(key)
+        t, v = d.get(key, ("none", None))
+        if cmd == "SET":
+            d[key] = ("string", a[1])
+            return b"OK"
+        if cmd == "GET":
+            return v if t == "string" else None
+        if cmd == "MSET":
+            if len({key_slot(k) for k in a[0::2]}) > 1:
+                raise ResponseError("CROSSSLOT Keys in request don't hash to the same slot")
+            for i in range(0, len(a), 2):
+                d[a[i]] = ("string", a[i + 1])
+            return b"OK"
+        if cmd in ("DEL", "UNLINK"):
+            return int(d.pop(key, None) is not None)
+        if cmd == "EXISTS":
+            return int(key in d)
+        if cmd == "TYPE":
+            return t.encode()
+        if cmd == "PTTL":
+            return -2 if key not in d else self.ks.ttl.get(key, -1)
+        if cmd == "OBJECT":
+            return {"string": b"embstr", "hash": b"listpack", "list": b"quicklist", "set": b"listpack",
+                    "zset": b"listpack", "stream": b"stream"}.get(t)
+        if cmd == "MEMORY":
+            return 72 if key in d else None
+        if cmd == "STRLEN":
+            return len(v)
+        if cmd == "GETRANGE":
+            return v[int(a[1]):int(a[2]) + 1]
+        if cmd in ("HLEN", "LLEN", "SCARD", "ZCARD", "XLEN"):
+            return len(v)
+        if cmd == "HSET":
+            if t == "none":
+                d[key] = ("hash", {})
+            h = d[key][1]
+            added = sum(1 for i in range(1, len(a), 2) if a[i] not in h)
+            h.update({a[i]: a[i + 1] for i in range(1, len(a), 2)})
+            return added
+        if cmd in ("HSCAN", "SSCAN"):
+            items = [x for kv in v.items() for x in kv] if cmd == "HSCAN" else sorted(v)
+            return [b"0", items]
+        if cmd == "LRANGE":
+            start, stop = int(a[1]), int(a[2])
+            return v[start:None if stop == -1 else stop + 1]
+        if cmd == "ZRANGE":  # RESP3 shape, as redis-py 8 returns it
+            start, stop = int(a[1]), int(a[2])
+            ordered = sorted(v.items(), key=lambda kv: (kv[1], kv[0]))
+            return [[m, s] for m, s in ordered[start:None if stop == -1 else stop + 1]]
+        if cmd == "XRANGE":
+            return [[eid, [x for kv in f.items() for x in kv]] for eid, f in v][: int(a[4])]
+        raise ResponseError(f"unknown command '{cmd}'")

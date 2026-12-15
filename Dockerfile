@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 LABEL org.opencontainers.image.title="Redis Cluster Manager" \
       org.opencontainers.image.version="2026.12.1" \
@@ -21,7 +21,7 @@ COPY requirements.txt .
 # runtime, and removing them takes them (and their CVEs) out of the image.
 RUN pip install --upgrade pip && pip install -r requirements.txt \
  && pip uninstall -y pip setuptools wheel \
- && rm -rf /usr/local/lib/python3.12/ensurepip/_bundled /root/.cache
+ && rm -rf /usr/local/lib/python3.*/ensurepip/_bundled /root/.cache
 
 RUN useradd --system --uid 10001 --home /srv rcm && mkdir -p /data && chown rcm /data
 COPY app ./app
@@ -29,10 +29,12 @@ COPY demo ./demo
 
 USER rcm
 VOLUME ["/data"]
-EXPOSE 8080
+# 8080: HTTP. 8443: HTTPS, served once a certificate is installed in the UI.
+EXPOSE 8080 8443
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
   CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz').status==200 else 1)"
 
-# Single worker: the live monitor keeps state in-process.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080", "--proxy-headers", "--forwarded-allow-ips", "*"]
+# One process: the live monitor keeps state in memory. app.serve runs the HTTP listener and
+# starts/reloads the HTTPS listener when a certificate is installed, replaced or removed.
+CMD ["python", "-m", "app.serve"]

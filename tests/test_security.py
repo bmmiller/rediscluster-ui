@@ -148,3 +148,12 @@ def test_login_throttle_locks_after_max_failures():
     t.check("other")  # other keys unaffected
     t.success("k")
     t.check("k")
+
+
+def test_index_assets_are_cache_busted(client):
+    import re
+    r = client.get("/")
+    assert r.headers["cache-control"] == "no-cache"
+    assets = re.findall(r'/static/[\w.]+\?v=([0-9a-f]{12})', r.text)
+    assert len(assets) == 5
+    assert client.get("/static/app.js").status_code == 200

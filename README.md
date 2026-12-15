@@ -1,6 +1,6 @@
 # Redis Cluster Manager
 
-A self-hosted web UI to monitor and operate **multiple Redis Clusters** from one place: live health and metrics, automatic topology discovery from a single node, one-click replica promotion (failover), multi-user access with roles, and per-user light/dark themes.
+A self-hosted web UI to monitor and operate **multiple Redis Clusters** from one place: live health and metrics, automatic topology discovery from a single node, one-click replica promotion (failover), a data explorer, a CLI console, live configuration editing, multi-user access with roles and email invitations, built-in HTTPS, and per-user light/dark themes.
 
 ![Cluster overview (dark)](docs/screenshots/cluster-dark.png)
 
@@ -18,8 +18,14 @@ A self-hosted web UI to monitor and operate **multiple Redis Clusters** from one
   - Per node: ops/sec, CPU %, memory (used / RSS / peak / % of `maxmemory`), fragmentation, clients and blocked clients, keys and TTL keys, hit rate, evictions and expirations, network in/out, rejected connections, error replies, replication link and **replication lag in bytes**, RDB and AOF status, uptime and version.
   - Live charts for the cluster and each node (ops, memory, clients, network, CPU, hit rate).
   - Node drill-down: slow log, connected clients (`CLIENT LIST`), `LATENCY LATEST`, full `CONFIG GET *` (secrets masked) and raw `INFO everything`.
+- **Data explorer.** Browse keys across all masters with `SCAN` (pattern and type filters, paged, never blocks Redis with `KEYS`), or look up an exact key. View strings (JSON pretty-printed), hashes, lists, sets, sorted sets, streams and RedisJSON values with TTL, encoding, memory, slot and owning node. Operators can delete keys (`UNLINK`).
+- **CLI console.** Run Redis commands against the cluster like `redis-cli -c`: keyed commands go to the master that owns the slot and `MOVED`/`ASK` redirects are followed. Or run a command on all masters, all nodes or one node. Blocking and connection-state commands (`MONITOR`, `SUBSCRIBE`, `BLPOP`, `MULTI`, `AUTH`…) are refused; destructive ones (`FLUSHALL`, `KEYS`, `CONFIG SET`, `CLUSTER RESET`…) ask for confirmation. Every command is audited (command name and first argument only). Command history with ↑/↓.
+- **Configuration.** View all of a node's settings by category (network, general, snapshotting, replication, security, memory, …) with help text. Settings that differ across nodes are marked and the per-node values shown side by side. Admins can change settings live (`CONFIG SET`) on one node, all masters or all nodes, and save them to `redis.conf` (`CONFIG REWRITE`). Secrets are never shown; settings that can't be changed at runtime are read-only.
 - **Failover from the UI.** On a replica, **Promote to master** runs `CLUSTER FAILOVER` in graceful (default), `FORCE` or `TAKEOVER` mode. The UI warns when the master is down or the replica is lagging, waits for the promotion to complete, and records it in the audit log.
-- **User management.** Roles are `viewer` (read-only), `operator` (add or edit clusters, failover) and `admin` (also manages users and sees the audit log). Admins can create, disable, delete and reset passwords, and can force a password change at the next login.
+- **User management.** Roles are `viewer` (read-only), `operator` (add or edit clusters, failover, CLI console) and `admin` (also manages users, settings and sees the audit log). Admins can create, rename, disable and delete users, change their email address, and reset passwords either by emailing a single-use reset link or by setting a temporary password (optionally forcing a change at the next login).
+- **Email invitations.** Add a user by email: they get a single-use link (72 hours by default) to choose their own password, and no password ever passes through the admin. Configure the SMTP server (STARTTLS, TLS or plain, with optional sign-in) on **Administration › Email delivery**, with a test-email button. The SMTP password is stored encrypted.
+- **HTTPS built in.** Give the web UI its own certificate on **Administration › Certificates**: paste or upload PEM (with chain and optionally encrypted key), upload a PKCS#12 file, or generate a self-signed one. Certificates are checked (key match, expiry, chain order, server-auth usage) and applied **live without a restart**. Optionally redirect HTTP to HTTPS.
+- **My settings.** The ⚙ next to your name opens your own settings: email address, theme and password.
 - **Strong password security.**
   - Passwords are hashed with **Argon2id** (64 MiB memory, 3 iterations, 4 lanes) and automatically re-hashed if the parameters change.
   - Password policy: at least 12 characters, using 3 of the 4 character classes.
@@ -40,7 +46,11 @@ A self-hosted web UI to monitor and operate **multiple Redis Clusters** from one
 | ![Node metrics](docs/screenshots/node-metrics-dark.png) Per-node metrics table | ![Node details](docs/screenshots/node-details-dark.png) Node drill-down |
 | ![Node charts](docs/screenshots/node-charts-dark.png) Per-node live charts | ![Cluster light](docs/screenshots/cluster-light.png) Cluster view (light) |
 | ![Add cluster](docs/screenshots/add-cluster-light.png) Add a cluster from one node (TLS) | ![Users](docs/screenshots/users-light.png) User management |
+| ![Explorer](docs/screenshots/explorer-dark.png) Data explorer | ![Console](docs/screenshots/console-dark.png) CLI console |
+| ![Configuration](docs/screenshots/configuration-dark.png) Node configuration | ![Certificates](docs/screenshots/certificates-light.png) HTTPS certificate for the UI |
+| ![Email delivery](docs/screenshots/email-light.png) Email delivery (SMTP) | ![Invite](docs/screenshots/invite-light.png) Invite a user by email |
 | ![Audit](docs/screenshots/audit-light.png) Audit log | ![Login](docs/screenshots/login-light.png) Sign-in |
+| ![My settings](docs/screenshots/settings-dark.png) My settings | |
 
 ## Quick start (Docker, PostgreSQL)
 
@@ -113,7 +123,13 @@ All settings are environment variables. See [.env.example](.env.example).
 | `ENCRYPTION_KEY` | derived from `SECRET_KEY` | Encrypts stored Redis passwords and client keys. If you change it, stored cluster passwords must be re-entered. |
 | `RCM_VERSION` | this checkout's release | Image tag pulled by the Compose files. |
 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | `admin` / random | First-run admin, created only while the users table is empty. |
-| `COOKIE_SECURE` | `false` | Set to `true` when served over HTTPS. |
+| `COOKIE_SECURE` | `false` | Force the `Secure` cookie flag. Not needed for the built-in HTTPS listener or a proxy that sends `X-Forwarded-Proto: https`: requests that arrive over HTTPS always get a `Secure` cookie. |
+| `HTTP_PORT` / `HTTPS_PORT` | `8080` / `8443` | Ports inside the container. HTTPS listens only once a certificate is installed. |
+| `HTTPS_PUBLIC_PORT` | `HTTPS_PORT` | The HTTPS port browsers use (when it is mapped differently), for links and the HTTP→HTTPS redirect. The Compose files set it from `WEBUI_HTTPS_PORT`. |
+| `FORWARDED_ALLOW_IPS` | `*` | Proxies trusted for `X-Forwarded-*` headers. Restrict it if the UI is reachable without your proxy. |
+| `CONSOLE_ROLE` | `operator` | Minimum role for the CLI console, or `off`. |
+| `EXPLORER_ROLE` | `viewer` | Minimum role to browse keys, or `off`. Deleting keys always needs `operator`. |
+| `CONFIG_EDIT_ROLE` | `admin` | Minimum role to change Redis configuration, or `off` (viewing is always allowed). |
 | `SESSION_HOURS` | `12` | Session lifetime. |
 | `POLL_INTERVAL` | `2` | Seconds between polls of each cluster. |
 | `HISTORY_POINTS` | `300` | In-memory chart history per node (300 × 2s = 10 min). |
@@ -122,9 +138,10 @@ All settings are environment variables. See [.env.example](.env.example).
 
 ### Production notes
 
-- Put the UI behind a TLS-terminating reverse proxy (nginx, Traefik, Caddy) and set `COOKIE_SECURE=true`. Allow long-lived responses on `/api/stream` (SSE): disable proxy buffering, or keep it off as the app requests via `X-Accel-Buffering: no`.
+- Serve the UI over HTTPS: install a certificate on **Administration › Certificates** (port 8443, mapped by `WEBUI_HTTPS_PORT`), or put it behind a TLS-terminating reverse proxy (nginx, Traefik, Caddy). Behind a proxy, allow long-lived responses on `/api/stream` (SSE): disable proxy buffering, or keep it off as the app requests via `X-Accel-Buffering: no`.
 - Run a **single instance with one worker**. Live monitoring state and chart history are kept in memory; all persistent data is in the database.
-- The Redis user the UI connects with needs at least `INFO`, `CLUSTER` (`NODES`, `INFO`, `FAILOVER`), `SLOWLOG`, `CLIENT LIST`, `LATENCY` and `CONFIG GET`.
+- The Redis user the UI connects with needs at least `INFO`, `CLUSTER` (`NODES`, `INFO`, `FAILOVER`), `SLOWLOG`, `CLIENT LIST`, `LATENCY` and `CONFIG GET`. The explorer also needs `SCAN`, `TYPE` and read commands; configuration editing needs `CONFIG SET`/`REWRITE`; the console needs whatever commands you run. Restrict with ACLs or the `*_ROLE` settings as needed.
+- Set **Administration › Email delivery › Web UI address used in links** to the address people use, so invitation links point to the right place behind a proxy.
 - `TAKEOVER` failover skips cluster consensus. Use it only when a majority of masters is unreachable.
 
 ## Failover behaviour
@@ -144,7 +161,7 @@ Redis masters won't vote for another failover of the same shard within `2 × clu
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
-SECRET_KEY=... ADMIN_PASSWORD='Your-Str0ng-Pass!' uvicorn app.main:app --port 8080
+SECRET_KEY=... ADMIN_PASSWORD='Your-Str0ng-Pass!' python -m app.serve   # HTTP on 8080, HTTPS on 8443 once a certificate is installed
 ```
 
 ## Running the tests
@@ -205,14 +222,19 @@ The [CI workflow](.github/workflows/ci.yml) runs the tests and a Docker build on
 
 ```
 app/
-  main.py           FastAPI: auth, users, clusters, failover, audit, SSE stream, static SPA
+  main.py           FastAPI: auth, users, invites, clusters, failover, console, explorer, config, certificates, audit, SSE, SPA
+  serve.py          entry point: HTTP listener plus a hot-swappable HTTPS listener
   redis_monitor.py  discovery (CLUSTER NODES), polling (INFO everything), health rules, history, failover
+  data_tools.py     CLI console (parsing, slot routing, redirects, safety rules) and key explorer (cluster-wide SCAN)
+  node_config.py    Redis configuration catalogue (categories, help, editability), CONFIG GET/SET/REWRITE across nodes
+  webtls.py         web UI certificate validation, PKCS#12, self-signed generation, live TLS context swap
+  mailer.py         SMTP settings and sending, invitation and reset emails
   security.py       Argon2id, Fernet secret encryption, JWT session cookies, RBAC, login throttling
-  db.py             SQLAlchemy models (users, clusters, discovered nodes, audit log), SQLite or PostgreSQL
+  db.py             SQLAlchemy models (users, clusters, discovered nodes, audit log, settings), SQLite or PostgreSQL
   config.py         environment configuration
   static/           dependency-free SPA (vanilla JS, canvas charts, CSS themes)
 demo/               demo cluster bootstrap, TLS cert generation, load generator
 tests/              pytest suite (SQLite + fake Redis Cluster)
 ```
 
-Stack: Python 3.12, FastAPI, redis-py (asyncio), SQLAlchemy 2, argon2-cffi, cryptography, PyJWT. The frontend has no build step and loads nothing from external CDNs.
+Stack: Python 3.15 (3.12+ works), FastAPI, redis-py (asyncio), SQLAlchemy 2, argon2-cffi, cryptography, PyJWT. The frontend has no build step and loads nothing from external CDNs.

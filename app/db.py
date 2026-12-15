@@ -1,14 +1,18 @@
 """Database models and session handling (SQLite or PostgreSQL via SQLAlchemy)."""
-from datetime import datetime, timezone
+import json
+import logging
 from contextlib import contextmanager
+from datetime import datetime, timezone
 
 from sqlalchemy import (
     Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint,
-    create_engine, event,
+    create_engine, event, inspect, text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 
 from .config import settings
+
+log = logging.getLogger("rcm.db")
 
 
 def utcnow() -> datetime:
@@ -30,6 +34,10 @@ class User(Base):
     # Bumped on password change / deactivation to invalidate existing sessions.
     token_version: Mapped[int] = mapped_column(Integer, default=0)
     must_change_password: Mapped[bool] = mapped_column(Boolean, default=False)
+    email: Mapped[str | None] = mapped_column(String(254), nullable=True)
+    # Pending email invitation: SHA-256 of the single-use token, and when it expires.
+    invite_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    invite_expires: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     last_login: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -69,6 +77,15 @@ class ClusterNode(Base):
     cluster: Mapped[Cluster] = relationship(back_populates="nodes")
 
 
+class AppSetting(Base):
+    """Server-wide settings edited in the UI (web certificate, email delivery). Values are JSON."""
+    __tablename__ = "app_settings"
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+    updated_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
 class AuditLog(Base):
     __tablename__ = "audit_log"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -98,6 +115,42 @@ SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 
 def init_db() -> None:
     Base.metadata.create_all(engine)
+    _add_missing_columns()
+
+
+def _add_missing_columns() -> None:
+    """Minimal forward migration: add nullable columns that newer versions introduced.
+
+    create_all() creates new tables but never alters existing ones."""
+    insp = inspect(engine)
+    for table in Base.metadata.sorted_tables:
+        if not insp.has_table(table.name):
+            continue
+        have = {c["name"] for c in insp.get_columns(table.name)}
+        for col in table.columns:
+            if col.name in have or not col.nullable:
+                continue
+            ddl = col.type.compile(dialect=engine.dialect)
+            with engine.begin() as conn:
+                conn.execute(text(f'ALTER TABLE {table.name} ADD COLUMN "{col.name}" {ddl}'))
+            log.info("Database upgraded: added column %s.%s", table.name, col.name)
+
+
+def get_setting(db, key: str, default=None):
+    row = db.get(AppSetting, key)
+    return json.loads(row.value) if row else default
+
+
+def put_setting(db, key: str, value, username: str | None = None) -> None:
+    row = db.get(AppSetting, key)
+    if value is None:
+        if row:
+            db.delete(row)
+    elif row:
+        row.value, row.updated_by = json.dumps(value), username
+    else:
+        db.add(AppSetting(key=key, value=json.dumps(value), updated_by=username))
+    db.commit()
 
 
 def get_db():
