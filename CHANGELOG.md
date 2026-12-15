@@ -4,6 +4,27 @@ All notable changes to this project are listed here. This file is generated
 from the git history by `scripts/changelog.py`; do not edit it by hand.
 Versions follow calendar versioning: `vYYYY.MM.N`.
 
+## v2026.12.3 — 2026-12-15
+
+### Fixed
+
+- Fix health flapping: stable topology node, report stuck slots and disagreeing nodes ([`cb1e1d6`](https://github.com/bmmiller/rediscluster-ui/commit/cb1e1d63c1ed449613f28d8253acc32f882d192b26cb4207c08f0e169bf55d74))
+  - Read the cluster layout from the same node on every poll while it answers (then a fixed order), instead of whichever node was listed first last time. Nodes can disagree, so health used to flip between their views.
+  - Ask every node for its own CLUSTER NODES and report: - slots stuck importing/migrating (only visible in the owner's own line), with how to fix them; - nodes that disagree about slot owners or about which node failed.
+
+### Other
+
+- Colour-code cluster environments; responsive layout; clearer startup errors ([`0d277dc`](https://github.com/bmmiller/rediscluster-ui/commit/0d277dc05d174c4181103c7bcc28195e94b40eeab671c6263d6407c07649ca66))
+  - Clusters can be marked Production (red), Test (green) or Development (blue) when added or edited. The colour shows in the menu (darker on hover and when selected), on the cluster card, as a badge, and as a darker background on the cluster page.
+  - Layout adapts to the width of the content: portrait monitors, split screens, tablets and phones. Slide-in menu on small screens; Users, Audit, Events, Slow log and Latency tables become cards when narrow.
+  - Promote to master: full-width button, replaced master on a 2nd line.
+  - Users table: role picker no longer collapses; dates fit; buttons wrap.
+  - Sign-in: when the browser drops the session cookie (COOKIE_SECURE=true over plain HTTP), say so instead of a silent 401, and log a warning.
+  - Sidebar shows the version right after signing in.
+  - Startup: log the version and uid; fix owners of files inside the data folder; check the folder is writable and explain why not (read-only mount, network share, --user). A database that cannot be opened gives a one-line explanation.
+
+**Full diff:** [v2026.12.2...v2026.12.3](https://github.com/bmmiller/rediscluster-ui/compare/v2026.12.2...v2026.12.3)
+
 ## v2026.12.2 — 2026-12-15
 
 ### Other
