@@ -64,7 +64,7 @@ jobs:
           git log -1 --format='Checked out %H (%s)'
       - uses: docker/setup-buildx-action@v3
       - name: Build image (not pushed)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: false
