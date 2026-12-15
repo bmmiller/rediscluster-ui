@@ -26,7 +26,7 @@ jobs:
           git checkout -q --detach "$GITHUB_SHA"
           git log -1 --format='Checked out %H (%s)'
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
