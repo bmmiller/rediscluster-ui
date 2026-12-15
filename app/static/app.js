@@ -45,6 +45,8 @@ const fmt = {
     return s < 5 ? "just now" : s < 60 ? `${Math.floor(s)}s ago` : s < 3600 ? `${Math.floor(s / 60)}m ago` : new Date(ts * 1000).toLocaleString();
   },
   date(iso) { return iso ? new Date(iso).toLocaleString() : "–"; },
+  // Date only, with the full time on hover: for narrow table columns.
+  day(iso) { return iso ? `<span title="${esc(new Date(iso).toLocaleString())}">${esc(new Date(iso).toLocaleDateString())}</span>` : "–"; },
 };
 const healthBadge = (h) => {
   const label = { ok: "Healthy", warn: "Degraded", error: "Unhealthy", pending: "Connecting" }[h] || h;
@@ -134,6 +136,21 @@ function confirmBox(title, html, okLabel = "Confirm", danger = false) {
 // ---------------------------------------------------------------- routing
 function go(path) { if (location.hash !== "#" + path) location.hash = path; else route(); }
 window.addEventListener("hashchange", route);
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { const s = $(".shell.nav-open"); if (s) s.classList.remove("nav-open"); }
+});
+
+// Tables with class "rtable" turn into one card per row on narrow screens; each cell
+// shows its column name, taken from the table header.
+function labelTables() {
+  document.querySelectorAll("table.rtable").forEach((t) => {
+    const heads = [...t.querySelectorAll("thead th")].map((th) => th.textContent.trim());
+    t.querySelectorAll("tbody td:not([data-label])").forEach((td) => {
+      td.dataset.label = td.colSpan > 1 ? "" : heads[td.cellIndex] || "";
+    });
+  });
+}
+new MutationObserver(labelTables).observe(document.getElementById("app"), { childList: true, subtree: true });
 
 function cleanupView() {
   if (S.es) { S.es.close(); S.es = null; }
@@ -170,10 +187,17 @@ function shell(content, active) {
   const me = S.me;
   const cl = S.clusters.map((c) => {
     const h = c.summary ? c.summary.health : "pending";
-    return `<a class="cl-link ${active === "c" + c.id ? "active" : ""}" href="#/cluster/${c.id}" data-cl="${c.id}"><span class="dot ${esc(h)}"></span>${esc(c.name)}</a>`;
+    return `<a class="cl-link ${envClass(c)} ${active === "c" + c.id ? "active" : ""}" href="#/cluster/${c.id}" data-cl="${c.id}" title="${esc(ENVS[c.environment] || "")}"><span class="dot ${esc(h)}"></span>${esc(c.name)}</a>`;
   }).join("");
+  // On a cluster's page, the page background takes the colour of its environment.
+  const cur = active && active.startsWith("c") ? S.clusters.find((x) => "c" + x.id === active) : null;
+  document.body.dataset.env = (cur && ENVS[cur.environment]) ? cur.environment : "";
   $("#app").innerHTML = `<div class="shell">
-    <aside class="sidebar">
+    <header class="topbar"><button class="ghost" id="navtoggle" aria-label="Menu" aria-expanded="false">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+      <img src="/static/favicon.svg" alt=""><b>Redis Cluster Manager</b></header>
+    <div class="scrim" id="scrim"></div>
+    <aside class="sidebar" id="sidebar">
       <div class="brand"><img src="/static/favicon.svg" alt="">Redis Cluster Manager</div>
       <div class="app-version" title="Redis Cluster Manager version">v${esc(me.version || "")}</div>
       <nav class="nav">
@@ -199,11 +223,22 @@ function shell(content, active) {
       </div>
     </aside>
     <main id="main">${content}</main></div>`;
+  const shellEl = $(".shell"), setNav = (open) => {
+    shellEl.classList.toggle("nav-open", open);
+    $("#navtoggle").setAttribute("aria-expanded", String(open));
+  };
+  $("#navtoggle").onclick = () => setNav(!shellEl.classList.contains("nav-open"));
+  $("#scrim").onclick = () => setNav(false);
+  $("#sidebar").addEventListener("click", (e) => { if (e.target.closest("a[href^='#']")) setNav(false); });
   $("#logout").onclick = async () => {
     await api("POST", "/api/auth/logout").catch(() => {});
     S.me = null; go("/login");
   };
 }
+const ENVS = { production: "Production", test: "Test", development: "Development" };
+const envClass = (c) => (ENVS[c.environment] ? `env-${c.environment}` : "");
+const envBadge = (c) => (ENVS[c.environment] ? `<span class="badge env ${envClass(c)}">${ENVS[c.environment]}</span>` : "");
+
 function updateNavDots() {
   S.clusters.forEach((c) => {
     const d = $(`#nav-clusters [data-cl="${c.id}"] .dot`);
@@ -232,6 +267,18 @@ function renderLogin() {
     btn.disabled = true;
     try {
       S.me = await api("POST", "/api/auth/login", { username: $("#u").value.trim(), password: $("#p").value });
+      // The password was right; check the browser kept the session cookie.
+      const check = await fetch("/api/me", { headers: { "X-Requested-With": "rcm" }, credentials: "same-origin" });
+      if (check.ok) S.me = await check.json();  // the full profile, with the app version
+      if (check.status === 401) {
+        S.me = null;
+        const http = location.protocol === "http:";
+        throw new Error("The password is correct, but your browser didn't keep the sign-in cookie. " + (http
+          ? "This page is open over plain http://, so if COOKIE_SECURE is true the browser drops the cookie: set " +
+            "COOKIE_SECURE=false, or open the HTTPS address. "
+          : "") + "A cookie from another app on this host with the same name can also block it: clear this " +
+          "site's cookies and try again.");
+      }
       // Server-side preference wins; it follows the user across browsers.
       applyTheme(S.me.theme || "system");
       go("/");
@@ -350,8 +397,8 @@ function drawDashboard() {
     const s = c.summary || { health: "pending", totals: {}, issues: [] };
     const t = s.totals || {};
     const issue = s.status === "error" ? s.error : (s.issues || [])[0];
-    return `<div class="card cluster-card" data-id="${c.id}" tabindex="0">
-      <div class="top"><span class="name grow">${esc(c.name)}</span>${c.tls_enabled ? '<span class="badge neutral" title="TLS enabled">🔒 TLS</span>' : ""}${healthBadge(s.health)}</div>
+    return `<div class="card cluster-card ${envClass(c)}" data-id="${c.id}" tabindex="0">
+      <div class="top"><span class="name grow">${esc(c.name)}</span>${envBadge(c)}${c.tls_enabled ? '<span class="badge neutral" title="TLS enabled">🔒 TLS</span>' : ""}${healthBadge(s.health)}</div>
       <div class="muted small mono">${esc(c.seed)} · ${esc((s.versions || []).join(", ") || "–")}</div>
       <div class="stats">
         <div><b>${s.master_count ?? "–"} / ${s.replica_count ?? "–"}</b><span>masters / replicas</span></div>
@@ -402,6 +449,11 @@ function clusterForm(existing) {
     title: existing ? `Edit cluster — ${esc(e.name)}` : "Add Redis Cluster",
     body: `<form id="cf" autocomplete="off">
       <label>Display name</label><input type="text" name="name" required maxlength="128" value="${esc(e.name || "")}" placeholder="production-cache">
+      <label>Environment</label>
+      <div class="env-pick" role="radiogroup">
+        ${[["production", "Production"], ["test", "Test"], ["development", "Development"], ["", "Not set"]].map(([v, l]) =>
+          `<label class="envopt ${v ? "env-" + v : ""}"><input type="radio" name="environment" value="${v}" ${(e.environment || "") === v ? "checked" : ""}><span>${l}</span></label>`).join("")}
+      </div>
       <label>Seed node (any one node)</label><input type="text" name="seed" required value="${esc(e.seed || "")}" placeholder="10.0.0.11:6379">
       <div class="help">Only one node is needed: all masters and replicas are discovered from <code>CLUSTER NODES</code>.</div>
       <div class="grid g2">
@@ -434,6 +486,7 @@ function clusterForm(existing) {
     password: f.password.value || null, tls_enabled: f.tls_enabled.checked, tls_verify: f.tls_verify.checked,
     tls_ca_cert: f.tls_ca_cert.value.trim() || null, tls_client_cert: f.tls_client_cert.value.trim() || null,
     tls_client_key: f.tls_client_key.value.trim() || null, address_map: f.address_map.value.trim() || null,
+    environment: f.environment.value || null,
   });
   const out = $("#cres", m.el);
   const busy = (b) => $$(".modal-foot button", m.el).forEach((x) => (x.disabled = b));
@@ -470,7 +523,7 @@ async function renderCluster(id) {
   if (!c) { toast("Cluster not found", "error"); return go("/"); }
   S.view = { id, tab: "topology", drawn: null };
   shell(`<div class="page-head">
-      <div class="grow"><h1>${esc(c.name)}</h1>
+      <div class="grow"><h1>${esc(c.name)} ${envBadge(c)}</h1>
         <div class="sub mono">${esc(c.seed)}${c.username ? " · user " + esc(c.username) : ""}${c.tls_enabled ? " · 🔒 TLS" + (c.tls_verify ? "" : " (no verify)") : ""}</div></div>
       <span id="chealth"></span><span class="live" id="live"><span class="dot"></span>live</span>
       ${can("operator") ? `<button id="edit">Edit</button><button class="danger" id="del">Remove</button>` : ""}
@@ -637,7 +690,7 @@ function nodeCard(n, st) {
       <span class="mono" title="${esc(n.id)}">${esc(n.id.slice(0, 8))}</span>
     </div>
     ${n.issues.length ? `<div class="issues">⚠ ${esc(n.issues.join(" · "))}</div>` : ""}
-    ${isRep && can("operator") ? `<div class="actions"><button class="sm" data-failover="${esc(n.id)}" title="Promote this replica to master">⇧ Promote to master${master ? ` (replace ${esc(master.addr)})` : ""}</button></div>` : ""}
+    ${isRep && can("operator") ? `<div class="actions"><button class="sm promote" data-failover="${esc(n.id)}" title="Promote this replica to master${master ? `, replacing ${esc(master.addr)}` : ""}"><span>⇧ Promote to master</span>${master ? `<span class="small muted mono">replaces ${esc(master.addr)}</span>` : ""}</button></div>` : ""}
   </div>`;
 }
 function topologyHtml(st) {
@@ -698,7 +751,7 @@ function clusterInfoHtml(st) {
 }
 function eventsHtml(st) {
   if (!st.events.length) return `<div class="card empty">No topology events since monitoring started.</div>`;
-  return `<div class="card"><table><thead><tr><th>Time</th><th>Node</th><th>Event</th></tr></thead><tbody>
+  return `<div class="card"><table class="rtable"><thead><tr><th>Time</th><th>Node</th><th>Event</th></tr></thead><tbody>
     ${st.events.map((e) => `<tr><td class="nowrap">${new Date(e.ts * 1000).toLocaleString()}</td><td class="mono">${esc(e.node)}</td><td>${esc(e.msg)}</td></tr>`).join("")}</tbody></table></div>`;
 }
 
@@ -765,14 +818,14 @@ async function nodeModal(nodeId) {
       mk("#nc-net", { format: fmt.kbps }, [{ label: "in", color: "--c1", data: f(4) }, { label: "out", color: "--c2", data: f(5) }]);
       mk("#nc-hit", { format: (v) => v.toFixed(1) + "%", max: 100 }, [{ label: "hit rate", color: "--c3", data: f(7) }]);
     } else if (t === "slowlog") {
-      el.innerHTML = err(d.slowlog) || (d.slowlog.length ? `<div class="table-wrap"><table><thead><tr><th>ID</th><th>Time</th><th class="num">Duration</th><th>Command</th><th>Client</th></tr></thead><tbody>
+      el.innerHTML = err(d.slowlog) || (d.slowlog.length ? `<div class="table-wrap"><table class="rtable"><thead><tr><th>ID</th><th>Time</th><th class="num">Duration</th><th>Command</th><th>Client</th></tr></thead><tbody>
         ${d.slowlog.map((s) => `<tr><td>${s.id}</td><td class="nowrap">${new Date(s.start_time * 1000).toLocaleString()}</td><td class="num">${fmt.num(s.duration)} µs</td>
           <td class="mono">${esc(String(s.command).slice(0, 300))}</td><td class="mono small">${esc(s.client_address || "")} ${esc(s.client_name || "")}</td></tr>`).join("")}</tbody></table></div>` : `<div class="empty">Slow log is empty.</div>`);
     } else if (t === "clients") {
       el.innerHTML = err(d.clients) || `<p class="muted small">${fmt.num(d.client_count)} connections${d.client_count > 200 ? " (first 200 shown)" : ""}</p><div class="table-wrap"><table><thead><tr><th>ID</th><th>Address</th><th>Name</th><th>User</th><th class="num">Age</th><th class="num">Idle</th><th>DB</th><th>Last cmd</th><th>Flags</th></tr></thead><tbody>
         ${d.clients.map((c) => `<tr><td>${esc(c.id)}</td><td class="mono">${esc(c.addr)}</td><td>${esc(c.name)}</td><td>${esc(c.user)}</td><td class="num">${fmt.dur(+c.age)}</td><td class="num">${fmt.dur(+c.idle)}</td><td>${esc(c.db)}</td><td class="mono">${esc(c.cmd)}</td><td>${esc(c.flags)}</td></tr>`).join("")}</tbody></table></div>`;
     } else if (t === "latency") {
-      el.innerHTML = err(d.latency) || (d.latency && d.latency.length ? `<table><thead><tr><th>Event</th><th>Last occurred</th><th class="num">Latest (ms)</th><th class="num">Max (ms)</th></tr></thead><tbody>
+      el.innerHTML = err(d.latency) || (d.latency && d.latency.length ? `<table class="rtable"><thead><tr><th>Event</th><th>Last occurred</th><th class="num">Latest (ms)</th><th class="num">Max (ms)</th></tr></thead><tbody>
         ${d.latency.map((r) => `<tr><td>${esc(r[0])}</td><td>${new Date(r[1] * 1000).toLocaleString()}</td><td class="num">${esc(r[2])}</td><td class="num">${esc(r[3])}</td></tr>`).join("")}</tbody></table>`
         : `<div class="empty">No latency spikes recorded.<br><span class="small">Enable with <code>CONFIG SET latency-monitor-threshold 100</code>.</span></div>`);
     } else if (t === "config") {
@@ -1152,19 +1205,19 @@ async function drawUsers() {
     : u.invite_expired ? '<span class="badge error" title="The invitation link expired">invite expired</span>'
     : u.invite_pending ? `<span class="badge warn" title="Expires ${esc(fmt.date(u.invite_expires))}">invited</span>`
     : '<span class="badge ok">active</span>';
-  $("#ulist").innerHTML = `<table><thead><tr><th>User</th><th>Email</th><th>Role</th><th>Status</th><th>Created</th><th>Last login</th><th></th></tr></thead><tbody>
+  $("#ulist").innerHTML = `<table class="rtable"><thead><tr><th>User</th><th>Email</th><th>Role</th><th>Status</th><th>Created</th><th>Last login</th><th></th></tr></thead><tbody>
     ${users.map((u) => `<tr data-id="${u.id}">
       <td><b>${esc(u.username)}</b>${u.id === S.me.id ? ' <span class="badge info">you</span>' : ""}${u.must_change_password ? ' <span class="badge warn" title="Must change password at next login">pw change</span>' : ""}</td>
       <td>${u.email ? `<span class="small">${esc(u.email)}</span>` : '<span class="muted small">—</span>'}</td>
       <td><select data-role ${u.id === S.me.id ? "disabled" : ""}>${["viewer", "operator", "admin"].map((r) => `<option ${r === u.role ? "selected" : ""}>${r}</option>`).join("")}</select></td>
       <td>${status(u)}</td>
-      <td class="nowrap">${fmt.date(u.created_at)}</td><td class="nowrap">${fmt.date(u.last_login)}</td>
-      <td class="right nowrap">
+      <td class="nowrap">${fmt.day(u.created_at)}</td><td class="nowrap">${fmt.day(u.last_login)}</td>
+      <td class="right"><div class="actions">
         ${u.invite_pending && u.last_login == null && u.email && u.is_active ? `<button class="sm" data-invite>Resend invite</button>` : ""}
         <button class="sm" data-edit>Edit</button>
         <button class="sm" data-reset>Reset password</button>
         ${u.id === S.me.id ? "" : `<button class="sm" data-toggle>${u.is_active ? "Disable" : "Enable"}</button><button class="sm danger" data-del>Delete</button>`}
-      </td></tr>`).join("")}</tbody></table>`;
+      </div></td></tr>`).join("")}</tbody></table>`;
   $$("#ulist tr[data-id]").forEach((tr) => {
     const id = +tr.dataset.id, u = users.find((x) => x.id === id);
     const act = async (body, msg) => { try { await api("PATCH", `/api/users/${id}`, body); toast(msg, "ok"); } catch (e) { toast(e.message, "error"); } drawUsers(); };
@@ -1311,7 +1364,7 @@ async function renderAudit() {
   shell(`<div class="page-head"><div class="grow"><h1>Audit log</h1><div class="sub">Sign-ins, user changes, cluster changes and failovers.</div></div></div>
     <div class="card"><div class="table-wrap" id="alist">Loading…</div></div>`, "audit");
   const rows = await api("GET", "/api/audit?limit=500");
-  $("#alist").innerHTML = `<table><thead><tr><th>Time</th><th>User</th><th>Action</th><th>Detail</th><th>IP</th></tr></thead><tbody>
+  $("#alist").innerHTML = `<table class="rtable"><thead><tr><th>Time</th><th>User</th><th>Action</th><th>Detail</th><th>IP</th></tr></thead><tbody>
     ${rows.map((r) => `<tr><td class="nowrap">${fmt.date(r.ts)}</td><td>${esc(r.username)}</td>
       <td><span class="badge ${r.action.includes("fail") ? "error" : r.action === "failover" ? "warn" : "neutral"}">${esc(r.action)}</span></td>
       <td>${esc(r.detail)}</td><td class="mono small">${esc(r.ip)}</td></tr>`).join("")}</tbody></table>`;

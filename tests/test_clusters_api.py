@@ -210,3 +210,12 @@ def test_clusters_reload_on_startup(fake, monkeypatch):
         pass
     assert [c.name for c in loaded] == ["saved"]
     assert loaded[0].password == PW and isinstance(loaded[0], ConnConfig)
+
+
+def test_cluster_environment_set_changed_and_validated(admin, fake, no_background):
+    cid = add_cluster(admin, environment="production").json()["id"]
+    assert admin.get("/api/clusters").json()[0]["environment"] == "production"
+    body = {"name": "prod", "seed": "10.0.0.11:6379", "password": None}
+    assert admin.put(f"/api/clusters/{cid}", json={**body, "environment": "test"}).json()["environment"] == "test"
+    assert admin.put(f"/api/clusters/{cid}", json={**body, "environment": None}).json()["environment"] is None
+    assert admin.put(f"/api/clusters/{cid}", json={**body, "environment": "staging"}).status_code == 422

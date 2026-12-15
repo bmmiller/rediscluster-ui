@@ -8,6 +8,7 @@ from sqlalchemy import (
     Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint,
     create_engine, event, inspect, text,
 )
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 
 from .config import settings
@@ -57,6 +58,8 @@ class Cluster(Base):
     tls_client_key_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     # Optional "announced_host:port = reachable_host:port" lines for NAT/Docker setups
     address_map: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # production | test | development, or unset: colours the cluster in the UI
+    environment: Mapped[str | None] = mapped_column(String(16), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
     nodes: Mapped[list["ClusterNode"]] = relationship(
@@ -113,7 +116,32 @@ if _url.startswith("sqlite"):
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 
 
+def _sqlite_open_error(err: Exception) -> SystemExit:
+    """A short explanation instead of a long traceback when the database file can't be opened."""
+    import os
+    path = engine.url.database or ""
+    folder = os.path.dirname(os.path.abspath(path)) or "."
+    try:
+        st = os.stat(folder)
+        where = f"owner {st.st_uid}:{st.st_gid}, mode {st.st_mode & 0o777:o}"
+    except OSError as e:
+        where = f"not accessible ({e.strerror})"
+    uid = os.getuid() if hasattr(os, "getuid") else "?"
+    msg = (f"Cannot open the SQLite database {path} ({err.__cause__ or err}). It runs as uid {uid}; the folder "
+           f"{folder} is {where}. Make the folder writable for that user: set PUID/PGID, or chown it on the host. "
+           "On an NFS/SMB share, use a Docker named volume or PostgreSQL instead.")
+    logging.getLogger("rcm").error(msg)
+    return SystemExit(msg)
+
+
 def init_db() -> None:
+    try:
+        with engine.connect():
+            pass
+    except OperationalError as e:
+        if engine.url.get_backend_name() == "sqlite":
+            raise _sqlite_open_error(e) from None
+        raise
     Base.metadata.create_all(engine)
     _add_missing_columns()
 

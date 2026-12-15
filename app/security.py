@@ -1,6 +1,7 @@
 """Password hashing (Argon2id), secret encryption (Fernet), sessions (JWT cookie), RBAC."""
 import base64
 import hashlib
+import logging
 import re
 import threading
 import time
@@ -117,6 +118,10 @@ def create_session_token(user: User) -> str:
 def set_session_cookie(response, token: str, request=None) -> None:
     """Secure cookie when COOKIE_SECURE is set, or automatically when the request came over HTTPS."""
     https = request is not None and request.url.scheme == "https"
+    if settings.COOKIE_SECURE and request is not None and not https:
+        logging.getLogger("rcm").warning(
+            "Sign-in over plain HTTP with COOKIE_SECURE=true: browsers drop the Secure session cookie, so the "
+            "next request gets 401. Use HTTPS, or set COOKIE_SECURE=false.")
     response.set_cookie(
         COOKIE_NAME, token, httponly=True, secure=settings.COOKIE_SECURE or https,
         samesite="strict", max_age=settings.SESSION_HOURS * 3600, path="/",

@@ -157,3 +157,22 @@ def test_index_assets_are_cache_busted(client):
     assets = re.findall(r'/static/[\w.]+\?v=([0-9a-f]{12})', r.text)
     assert len(assets) == 5
     assert client.get("/static/app.js").status_code == 200
+
+
+def test_secure_cookie_over_http_logs_a_hint(client, monkeypatch, caplog):
+    from app import security
+    from .conftest import login
+    monkeypatch.setattr(security.settings, "COOKIE_SECURE", True)
+    with caplog.at_level("WARNING", logger="rcm"):
+        login(client)
+    assert "COOKIE_SECURE=false" in caplog.text
+
+
+def test_unopenable_sqlite_gives_a_short_message(tmp_path):
+    import subprocess
+    import sys
+    env = {**__import__("os").environ, "DATABASE_URL": f"sqlite:///{tmp_path}/missing/dir/rcm.db"}
+    r = subprocess.run([sys.executable, "-c", "from app.db import init_db; init_db()"],
+                       capture_output=True, text=True, env=env)
+    assert r.returncode == 1 and "Cannot open the SQLite database" in r.stderr
+    assert "Traceback" not in r.stderr

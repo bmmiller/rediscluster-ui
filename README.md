@@ -8,6 +8,7 @@ A self-hosted web UI to monitor and operate **multiple Redis Clusters** from one
 
 - **Many clusters, one UI.** Each cluster is polled continuously (every 2s by default) and streamed to the browser in real time over Server-Sent Events.
 - **Enter one node, get the whole cluster.** Give any single `host:port`. Every master and replica is discovered from `CLUSTER NODES`, and discovered nodes are saved as fallback seeds in case the original seed node goes down.
+- **Colour-coded environments.** Mark each cluster as Production (red), Test (green) or Development (blue) when adding or editing it. The colour shows in the menu, on the cluster's card, and as the background of the cluster's own page, so it's always clear which environment you're working in.
 - **Password-protected clusters, with or without TLS.**
   - Password auth (`requirepass`), with an optional Redis 6+ ACL username.
   - TLS with your own CA certificate (or the system CAs), optional mutual TLS with a client cert and key, and an option to turn verification off for self-signed lab setups.
@@ -25,6 +26,7 @@ A self-hosted web UI to monitor and operate **multiple Redis Clusters** from one
 - **User management.** Roles are `viewer` (read-only), `operator` (add or edit clusters, failover, CLI console) and `admin` (also manages users, settings and sees the audit log). Admins can create, rename, disable and delete users, change their email address, and reset passwords either by emailing a single-use reset link or by setting a temporary password (optionally forcing a change at the next login).
 - **Email invitations.** Add a user by email: they get a single-use link (72 hours by default) to choose their own password, and no password ever passes through the admin. Configure the SMTP server (STARTTLS, TLS or plain, with optional sign-in) on **Administration › Email delivery**, with a test-email button. The SMTP password is stored encrypted.
 - **HTTPS built in.** Give the web UI its own certificate on **Administration › Certificates**: paste or upload PEM (with chain and optionally encrypted key), upload a PKCS#12 file, or generate a self-signed one. Certificates are checked (key match, expiry, chain order, server-auth usage) and applied **live without a restart**. Optionally redirect HTTP to HTTPS.
+- **Works on any screen.** The layout adapts to the space available: portrait monitors, split screens, tablets and phones. On small screens the menu slides in, and wide tables turn into one card per row.
 - **My settings.** The ⚙ next to your name opens your own settings: email address, theme and password.
 - **Strong password security.**
   - Passwords are hashed with **Argon2id** (64 MiB memory, 3 iterations, 4 lanes) and automatically re-hashed if the parameters change.

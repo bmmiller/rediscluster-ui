@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from functools import lru_cache
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, StreamingResponse
@@ -503,6 +504,7 @@ class ClusterIn(BaseModel):
     tls_client_cert: str | None = None
     tls_client_key: str | None = None
     address_map: str | None = None
+    environment: Literal["production", "test", "development"] | None = None
 
 
 def _split_seed(seed: str) -> tuple[str, int]:
@@ -522,6 +524,7 @@ def cluster_out(c: Cluster) -> dict:
     return {"id": c.id, "name": c.name, "seed": f"{c.seed_host}:{c.seed_port}", "username": c.username,
             "tls_enabled": c.tls_enabled, "tls_verify": c.tls_verify, "has_ca_cert": bool(c.tls_ca_cert),
             "has_client_cert": bool(c.tls_client_cert), "address_map": c.address_map or "",
+            "environment": c.environment,
             "known_nodes": [f"{n.host}:{n.port}" for n in c.nodes],
             "created_at": c.created_at.isoformat() if c.created_at else None, "created_by": c.created_by}
 
@@ -575,7 +578,7 @@ async def create_cluster(body: ClusterIn, request: Request, user: User = Depends
                 password_enc=sec.encrypt(cfg.password), tls_enabled=cfg.tls_enabled, tls_verify=cfg.tls_verify,
                 tls_ca_cert=cfg.tls_ca_cert, tls_client_cert=cfg.tls_client_cert,
                 tls_client_key_enc=sec.encrypt(cfg.tls_client_key), address_map=body.address_map,
-                created_by=user.username)
+                environment=body.environment, created_by=user.username)
     db.add(c)
     db.commit()
     for n in result["nodes"]:
@@ -607,6 +610,7 @@ async def update_cluster(cluster_id: int, body: ClusterIn, request: Request,
     c.tls_ca_cert, c.tls_client_cert = cfg.tls_ca_cert, cfg.tls_client_cert
     c.tls_client_key_enc = sec.encrypt(cfg.tls_client_key)
     c.address_map = body.address_map
+    c.environment = body.environment
     db.commit()
     db.refresh(c)
     manager.set(cluster_to_cfg(c))
