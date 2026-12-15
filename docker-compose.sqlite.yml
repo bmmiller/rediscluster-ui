@@ -17,10 +17,17 @@ services:
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      # User and group the app runs as; owner of the data folder (see .env.example).
+      PUID: ${PUID:-10001}
+      PGID: ${PGID:-10001}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
       HTTPS_PUBLIC_PORT: ${WEBUI_HTTPS_PORT:-8443}  # used for HTTP -> HTTPS redirects
     # 8443 serves HTTPS once a certificate is installed under Administration > Certificates.
     ports: ["${WEBUI_PORT:-8080}:8080", "${WEBUI_HTTPS_PORT:-8443}:8443"]
+    # Named volume by default. To keep the database in a host folder instead, use e.g.
+    #   volumes: ["/srv/rcm/data:/data"]
+    # and set PUID/PGID to that folder's owner: the container takes ownership of it
+    # at startup and runs as that user, so no chmod 777 is needed.
     volumes: ["rcmdata:/data"]
 
 volumes:

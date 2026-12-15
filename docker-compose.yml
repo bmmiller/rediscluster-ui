@@ -71,6 +71,9 @@ services:
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      # User and group the app runs as; owner of the data folder (see .env.example).
+      PUID: ${PUID:-10001}
+      PGID: ${PGID:-10001}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
       POLL_INTERVAL: ${POLL_INTERVAL:-2}
       HTTPS_PUBLIC_PORT: ${WEBUI_HTTPS_PORT:-8443}  # used for HTTP -> HTTPS redirects

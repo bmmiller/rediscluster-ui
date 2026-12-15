@@ -71,6 +71,21 @@ jobs:
         with:
           context: .
           push: false
+          load: true
           tags: rediscluster-ui:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Smoke test the image (PUID/PGID, root-owned data folder)
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/data" && sudo chown 0:0 "$RUNNER_TEMP/data"
+          docker run -d --name rcm -p 8080:8080 -v "$RUNNER_TEMP/data:/data" \
+            -e SECRET_KEY=ci-smoke-test-secret-key-0123456789abcdef -e ADMIN_PASSWORD='Ci-Smoke-Passw0rd!' \
+            -e PUID=1234 -e PGID=2345 rediscluster-ui:ci
+          for i in $(seq 30); do curl -sf localhost:8080/healthz && break; sleep 1; done
+          curl -sf localhost:8080/healthz
+          test "$(docker exec rcm awk '/^Uid/{print $2}' /proc/1/status)" = 1234
+          test "$(stat -c %u:%g "$RUNNER_TEMP/data/rcm.db")" = 1234:2345
+          docker rm -f rcm
+          # PUID=0 must be refused
+          if timeout 30 docker run --rm -e SECRET_KEY=x -e PUID=0 rediscluster-ui:ci; then exit 1; fi

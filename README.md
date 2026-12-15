@@ -100,6 +100,23 @@ docker compose -f docker-compose.sqlite.yml up -d
 
 The database is stored in the `rcmdata` volume at `/data/rcm.db`.
 
+#### Running as your own user (bind mounts)
+
+The app never runs as root. It runs as `PUID`:`PGID`, which default to `10001:10001`. At startup the container makes the data folder (`/data`) belong to that user, then drops all privileges. To keep the database in a host folder, mount it and set `PUID`/`PGID` to the folder's owner:
+
+```yaml
+services:
+  webui:
+    environment:
+      PUID: 1000   # id -u on the Docker host
+      PGID: 1000   # id -g
+    volumes: ["/srv/rcm/data:/data"]
+```
+
+You don't need `chmod 777`. If the folder belongs to someone else, it is `chown`ed to `PUID:PGID` on startup. `PUID=0` is refused.
+
+The container starts as root only for that ownership step. If your platform doesn't allow that, run it with `user: "1000:1000"` (or `docker run --user`) instead. The folder must then already belong to that user; if it doesn't, the container stops with a message naming the folder and the `chown` to run.
+
 ### Building the image from source
 
 `docker-compose.build.yml` is an override that builds the image from your checkout instead of pulling it:
@@ -123,6 +140,7 @@ All settings are environment variables. See [.env.example](.env.example).
 | `ENCRYPTION_KEY` | derived from `SECRET_KEY` | Encrypts stored Redis passwords and client keys. If you change it, stored cluster passwords must be re-entered. |
 | `RCM_VERSION` | this checkout's release | Image tag pulled by the Compose files. |
 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | `admin` / random | First-run admin, created only while the users table is empty. |
+| `PUID` / `PGID` | `10001` / `10001` | User and group the app runs as; the data folder is given to them at startup. Set them to the owner of a bind-mounted folder. |
 | `COOKIE_SECURE` | `false` | Force the `Secure` cookie flag. Not needed for the built-in HTTPS listener or a proxy that sends `X-Forwarded-Proto: https`: requests that arrive over HTTPS always get a `Secure` cookie. |
 | `HTTP_PORT` / `HTTPS_PORT` | `8080` / `8443` | Ports inside the container. HTTPS listens only once a certificate is installed. |
 | `HTTPS_PUBLIC_PORT` | `HTTPS_PORT` | The HTTPS port browsers use (when it is mapped differently), for links and the HTTP→HTTPS redirect. The Compose files set it from `WEBUI_HTTPS_PORT`. |
