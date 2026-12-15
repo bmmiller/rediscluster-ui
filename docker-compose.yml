@@ -1,14 +1,16 @@
-# Redis Cluster Manager — Web UI + PostgreSQL.
+# Redis Cluster Manager — Web UI + PostgreSQL, using the released image from GHCR.
 #
 #   cp .env.example .env        # then edit the secrets
-#   docker compose up -d --build
+#   docker compose up -d
 #   open http://localhost:8080
 #
 # Optional demo clusters to try it out (6-node plain + 6-node TLS, with load):
-#   docker compose --profile demo up -d --build
+#   docker compose --profile demo up -d
 #   then add a cluster with seed 172.28.0.11:6379 (plain) or 172.28.0.21:6379 (TLS).
 #
-# Prefer SQLite? docker compose -f docker-compose.sqlite.yml up -d --build
+# Image version: set RCM_VERSION in .env to run another release.
+# Build from source instead: add  -f docker-compose.yml -f docker-compose.build.yml  and --build
+# Prefer SQLite? docker compose -f docker-compose.sqlite.yml up -d
 
 name: redis-cluster-manager
 
@@ -53,8 +55,7 @@ services:
     networks: [backend]
 
   webui:
-    build: .
-    image: redis-cluster-manager:latest
+    image: ghcr.io/bmmiller/rediscluster-ui:${RCM_VERSION:-2026.12.1}
     restart: unless-stopped
     depends_on:
       db: { condition: service_healthy }
@@ -120,7 +121,7 @@ services:
 
   # Light synthetic traffic against both demo clusters so the charts move.
   demo-load:
-    image: redis-cluster-manager:latest
+    image: ghcr.io/bmmiller/rediscluster-ui:${RCM_VERSION:-2026.12.1}
     profiles: ["demo"]
     restart: unless-stopped
     depends_on:

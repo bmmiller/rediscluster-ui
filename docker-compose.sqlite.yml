@@ -1,12 +1,14 @@
-# Redis Cluster Manager with an embedded SQLite database (no PostgreSQL).
+# Redis Cluster Manager with an embedded SQLite database (no PostgreSQL),
+# using the released image from GHCR.
 #   cp .env.example .env   # set SECRET_KEY
-#   docker compose -f docker-compose.sqlite.yml up -d --build
+#   docker compose -f docker-compose.sqlite.yml up -d
+# Build from source instead:
+#   docker compose -f docker-compose.sqlite.yml -f docker-compose.build.yml up -d --build
 name: redis-cluster-manager-sqlite
 
 services:
   webui:
-    build: .
-    image: redis-cluster-manager:latest
+    image: ghcr.io/bmmiller/rediscluster-ui:${RCM_VERSION:-2026.12.1}
     restart: unless-stopped
     environment:
       DB_BACKEND: sqlite

@@ -1,0 +1,11 @@
+# Override: build the image from this checkout instead of pulling it from GHCR.
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml --profile demo up -d --build
+#   docker compose -f docker-compose.sqlite.yml -f docker-compose.build.yml up -d --build
+services:
+  webui:
+    build: .
+    image: rediscluster-ui:local
+  demo-load:
+    build: .
+    image: rediscluster-ui:local
+    profiles: ["demo"]

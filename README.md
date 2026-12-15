@@ -44,14 +44,18 @@ A self-hosted web UI to monitor and operate **multiple Redis Clusters** from one
 
 ## Quick start (Docker, PostgreSQL)
 
+The Compose files run the released image, `ghcr.io/bmmiller/rediscluster-ui:<version>`, pinned to the release of the checkout you're on.
+
 ```bash
-git clone https://github.com/bmmiller/rediscluster-ui.git
+git clone --branch v2026.12.1 https://github.com/bmmiller/rediscluster-ui.git
 cd rediscluster-ui
 cp .env.example .env
 # Edit .env: set SECRET_KEY and POSTGRES_PASSWORD (and optionally ADMIN_PASSWORD)
 #   python -c "import secrets; print(secrets.token_urlsafe(48))"
-docker compose up -d --build
+docker compose up -d
 ```
+
+To run a different release, set `RCM_VERSION` in `.env` (for example `RCM_VERSION=2026.12.1`).
 
 Open <http://localhost:8080> and sign in as `admin`.
 
@@ -61,7 +65,7 @@ Open <http://localhost:8080> and sign in as `admin`.
 ### Try it with the demo clusters
 
 ```bash
-docker compose --profile demo up -d --build
+docker compose --profile demo up -d
 ```
 
 This starts two 3-master / 3-replica clusters on the `172.28.0.0/24` Docker network, plus a small load generator so the charts have data:
@@ -81,10 +85,19 @@ Any node works as the seed; try a replica.
 ### SQLite instead of PostgreSQL
 
 ```bash
-docker compose -f docker-compose.sqlite.yml up -d --build
+docker compose -f docker-compose.sqlite.yml up -d
 ```
 
 The database is stored in the `rcmdata` volume at `/data/rcm.db`.
+
+### Building the image from source
+
+`docker-compose.build.yml` is an override that builds the image from your checkout instead of pulling it:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.build.yml --profile demo up -d --build
+docker compose -f docker-compose.sqlite.yml -f docker-compose.build.yml up -d --build
+```
 
 ## Configuration
 
@@ -98,6 +111,7 @@ All settings are environment variables. See [.env.example](.env.example).
 | `POSTGRES_HOST` / `POSTGRES_PORT` / `POSTGRES_DB` / `POSTGRES_USER` / `POSTGRES_PASSWORD` | `db` / `5432` / `rcm` / `rcm` / – | PostgreSQL connection settings. |
 | `SECRET_KEY` | random (warns) | Signs session tokens. **Set it and keep it stable.** |
 | `ENCRYPTION_KEY` | derived from `SECRET_KEY` | Encrypts stored Redis passwords and client keys. If you change it, stored cluster passwords must be re-entered. |
+| `RCM_VERSION` | this checkout's release | Image tag pulled by the Compose files. |
 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | `admin` / random | First-run admin, created only while the users table is empty. |
 | `COOKIE_SECURE` | `false` | Set to `true` when served over HTTPS. |
 | `SESSION_HOURS` | `12` | Session lifetime. |
@@ -150,9 +164,42 @@ It covers:
 - **Monitoring:** `CLUSTER NODES` parsing, metric calculations, every health rule, seed fallback, uncovered slots, replication lag, failover in all modes, and TLS client options.
 - **Database:** SQLite pragmas, constraints, cascading deletes, and database URL selection.
 
-## Versioning
+## Versioning and releases
 
-Releases use calendar versions, `vYYYY.MM.N`: `v2026.12.1` is the first release of December 2026. The version lives in `app/__init__.py` and the `Dockerfile` label. It is reported by `/healthz` and `/api/me` and shown in the sidebar. See [CHANGELOG.md](CHANGELOG.md).
+Releases use calendar versions, `vYYYY.MM.N`: `v2026.12.1` is the first release of December 2026. The version is kept in `app/__init__.py`, the `Dockerfile` label and the image tag in the Compose files. It is reported by `/healthz` and `/api/me` and shown in the sidebar.
+
+[CHANGELOG.md](CHANGELOG.md) is **generated from the git history** by `scripts/changelog.py`, so don't edit it by hand.
+
+- Commits are grouped by release tag into sections: Added, Changed, Fixed, Removed, Security, Documentation, Tests and Maintenance.
+- Either a [Conventional Commits](https://www.conventionalcommits.org/) prefix (`feat:`, `fix:`, `docs:`, …) or the first word of the subject (`Add`, `Fix`, `Remove`, …) decides the section.
+- Bullet points in a commit body become sub-items, so a descriptive commit body produces a good changelog.
+
+To cut a release:
+
+```bash
+# 1. Set the version everywhere and generate CHANGELOG.md
+python scripts/changelog.py --release v2026.12.2
+# 2. Review, then commit and push
+git commit -am "Release v2026.12.2"
+git push
+# 3. Tag and push the tag
+git tag -a v2026.12.2 -m "v2026.12.2"
+git push origin v2026.12.2
+```
+
+Pushing the tag runs the [Release workflow](.github/workflows/release.yml). It:
+
+1. checks that the tag matches the version in the code, and runs the tests;
+2. builds `ghcr.io/bmmiller/rediscluster-ui:<version>` and `:latest` for amd64 and arm64, and pushes them;
+3. creates the GitHub Release, with notes generated from the commits since the previous tag.
+
+Other commands:
+
+- `python scripts/changelog.py` regenerates CHANGELOG.md, with untagged commits under **Unreleased**.
+- `--notes vX` prints the release notes for one tag.
+- `--check` exits with an error if CHANGELOG.md is out of date.
+
+The [CI workflow](.github/workflows/ci.yml) runs the tests and a Docker build on every push to `main` and on every pull request.
 
 ## Architecture
 
