@@ -184,6 +184,7 @@ function shell(content, active) {
         <a class="userchip" href="#/account" title="Account settings"><span class="avatar">${esc(me.username.slice(0, 2))}</span>
           <span class="grow"><b>${esc(me.username)}</b><br><span class="muted small">${esc(me.role)}</span></span></a>
         <button class="ghost sm" id="logout">⎋ Sign out</button>
+        <div class="muted small" style="padding:0 8px">v${esc(me.version || "")}</div>
       </div>
     </aside>
     <main id="main">${content}</main></div>`;

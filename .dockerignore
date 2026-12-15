@@ -5,3 +5,6 @@ docs
 .env
 **/__pycache__
 *.db
+tests
+pytest.ini
+requirements-dev.txt

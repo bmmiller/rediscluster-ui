@@ -17,6 +17,9 @@ from .config import settings
 from .db import User, get_db
 
 COOKIE_NAME = "rcm_session"
+# Endpoints a user may still call while an admin-set password must be changed.
+PASSWORD_CHANGE_ALLOWED = {("GET", "/api/me"), ("PATCH", "/api/me"), ("POST", "/api/me/password"),
+                           ("POST", "/api/auth/logout")}
 ROLES = ("viewer", "operator", "admin")
 
 # Argon2id, OWASP-recommended parameters (64 MiB memory, 3 iterations, 4 lanes).
@@ -46,21 +49,21 @@ def needs_rehash(pw_hash: str) -> bool:
 def password_problems(pw: str, username: str = "") -> list[str]:
     problems = []
     if len(pw) < settings.MIN_PASSWORD_LENGTH:
-        problems.append(f"at least {settings.MIN_PASSWORD_LENGTH} characters")
+        problems.append(f"must be at least {settings.MIN_PASSWORD_LENGTH} characters")
     classes = sum(bool(re.search(p, pw)) for p in (r"[a-z]", r"[A-Z]", r"\d", r"[^A-Za-z0-9]"))
     if classes < 3:
-        problems.append("at least 3 of: lowercase, uppercase, digit, symbol")
+        problems.append("must use at least 3 of: lowercase, uppercase, digit, symbol")
     if username and username.lower() in pw.lower():
         problems.append("must not contain the username")
     if len(pw) > 256:
-        problems.append("at most 256 characters")
+        problems.append("must be at most 256 characters")
     return problems
 
 
 def check_password_policy(pw: str, username: str = "") -> None:
     problems = password_problems(pw, username)
     if problems:
-        raise HTTPException(400, "Password must have " + "; ".join(problems))
+        raise HTTPException(400, "Password " + "; ".join(problems))
 
 
 # ---------- encryption of stored secrets ----------
@@ -135,6 +138,8 @@ def current_user(request: Request, db: Session = Depends(get_db)) -> User:
     if request.method not in ("GET", "HEAD", "OPTIONS"):
         if request.headers.get("x-requested-with") != "rcm":
             raise HTTPException(403, "Missing CSRF header")
+    if user.must_change_password and (request.method, request.url.path) not in PASSWORD_CHANGE_ALLOWED:
+        raise HTTPException(403, "You must change your password before continuing")
     return user
 
 

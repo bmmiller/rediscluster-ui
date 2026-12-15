@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from . import __version__
 from . import security as sec
 from .config import settings
 from .db import AuditLog, Cluster, ClusterNode, User, audit, backend_name, db_session, get_db, init_db, utcnow
@@ -84,12 +85,12 @@ async def lifespan(app: FastAPI):
             except Exception as e:  # noqa: BLE001
                 log.error("Cannot load cluster %s: %s", c.name, e)
     manager.start()
-    log.info("Redis Cluster Manager started (database: %s)", backend_name())
+    log.info("Redis Cluster Manager %s started (database: %s)", __version__, backend_name())
     yield
     await manager.stop()
 
 
-app = FastAPI(title="Redis Cluster Manager", lifespan=lifespan, docs_url=None, redoc_url=None)
+app = FastAPI(title="Redis Cluster Manager", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None)
 
 
 @app.middleware("http")
@@ -153,7 +154,7 @@ def logout(response: Response):
 
 @app.get("/api/me")
 def me(user: User = Depends(sec.current_user)):
-    return {**user_out(user), "db_backend": backend_name()}
+    return {**user_out(user), "db_backend": backend_name(), "version": __version__}
 
 
 class MeUpdate(BaseModel):
@@ -475,6 +476,8 @@ async def stream(request: Request, cluster: int | None = None, db: Session = Dep
     user = sec.user_from_token(request.cookies.get(sec.COOKIE_NAME), db)
     if not user:
         raise HTTPException(401, "Not authenticated")
+    if user.must_change_password:
+        raise HTTPException(403, "You must change your password before continuing")
     user_id, version = user.id, user.token_version
     db.close()
 
@@ -517,7 +520,7 @@ async def stream(request: Request, cluster: int | None = None, db: Session = Dep
 
 @app.get("/healthz")
 def healthz():
-    return {"ok": True, "time": datetime.now(timezone.utc).isoformat()}
+    return {"ok": True, "version": __version__, "time": datetime.now(timezone.utc).isoformat()}
 
 
 # ------------------------------------------------------------------ static SPA

@@ -133,6 +133,27 @@ pip install -r requirements.txt
 SECRET_KEY=... ADMIN_PASSWORD='Your-Str0ng-Pass!' uvicorn app.main:app --port 8080
 ```
 
+## Running the tests
+
+The test suite runs against a temporary **SQLite** database and an in-memory fake Redis Cluster, so it needs neither Docker nor a real Redis:
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+It covers:
+
+- **Security:** Argon2id hashing and rehashing, the password policy, encryption of stored secrets, session tokens (tampering, revocation, other keys), and login lockout.
+- **Accounts:** login, logout, CSRF, per-user themes, password changes (including server-side enforcement of admin-forced changes), user management, the last-admin safeguard, role-based access for each role, the audit log, and security headers.
+- **Clusters:** add, test, edit and delete clusters; one-node discovery; encryption of stored passwords; seed parsing; and the state, history and failover endpoints.
+- **Monitoring:** `CLUSTER NODES` parsing, metric calculations, every health rule, seed fallback, uncovered slots, replication lag, failover in all modes, and TLS client options.
+- **Database:** SQLite pragmas, constraints, cascading deletes, and database URL selection.
+
+## Versioning
+
+Releases use calendar versions, `vYYYY.MM.N`: `v2026.12.1` is the first release of December 2026. The version lives in `app/__init__.py` and the `Dockerfile` label. It is reported by `/healthz` and `/api/me` and shown in the sidebar. See [CHANGELOG.md](CHANGELOG.md).
+
 ## Architecture
 
 ```
@@ -144,6 +165,7 @@ app/
   config.py         environment configuration
   static/           dependency-free SPA (vanilla JS, canvas charts, CSS themes)
 demo/               demo cluster bootstrap, TLS cert generation, load generator
+tests/              pytest suite (SQLite + fake Redis Cluster)
 ```
 
 Stack: Python 3.12, FastAPI, redis-py (asyncio), SQLAlchemy 2, argon2-cffi, cryptography, PyJWT. The frontend has no build step and loads nothing from external CDNs.

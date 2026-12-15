@@ -1,5 +1,9 @@
 FROM python:3.12-slim
 
+LABEL org.opencontainers.image.title="Redis Cluster Manager" \
+      org.opencontainers.image.version="2026.12.1" \
+      org.opencontainers.image.source="https://github.com/bmmiller/rediscluster-ui"
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \

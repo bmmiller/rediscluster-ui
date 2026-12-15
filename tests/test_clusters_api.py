@@ -1,0 +1,211 @@
+"""API tests for cluster CRUD, discovery, state, history and failover (Redis is faked)."""
+import pytest
+
+from app import main
+from app.db import Cluster, ClusterNode, SessionLocal
+from app.redis_monitor import ClusterMonitor, ConnConfig, manager
+
+from .conftest import login, make_user
+from .fake_cluster import FakeCluster
+
+PW = "Cluster-Pass-1!"
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    """Route every Redis connection made by the app to an in-memory cluster."""
+    cluster = FakeCluster()
+    monkeypatch.setattr(ClusterMonitor, "client", lambda self, h, p: cluster.client(h, p))
+    return cluster
+
+
+@pytest.fixture
+def no_background(monkeypatch):
+    """Don't start background refresh tasks from manager.set(); tests refresh explicitly."""
+    def set_(cfg):
+        manager.monitors[cfg.cluster_id] = ClusterMonitor(cfg)
+    monkeypatch.setattr(manager, "set", set_)
+
+
+def add_cluster(c, name="prod", seed="10.0.0.11:6379", **extra):
+    return c.post("/api/clusters", json={"name": name, "seed": seed, "password": PW, **extra})
+
+
+def test_test_connection_discovers_all_nodes_from_one_seed(admin, fake):
+    r = admin.post("/api/clusters/test", json={"name": "x", "seed": "10.0.0.15:6379", "password": PW})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["cluster_state"] == "ok"
+    assert len(body["nodes"]) == 6
+    assert sorted(n["role"] for n in body["nodes"]) == ["master"] * 3 + ["replica"] * 3
+    assert all(n["reachable"] and n["version"] == "7.4.1" for n in body["nodes"])
+
+
+def test_test_connection_reports_unreachable_seed(admin, fake):
+    fake.by_addr("10.0.0.11:6379")["down"] = True
+    r = admin.post("/api/clusters/test", json={"name": "x", "seed": "10.0.0.11:6379", "password": PW})
+    assert r.status_code == 400
+    assert "No reachable node" in r.json()["detail"]
+
+
+def test_create_cluster_persists_encrypted_password_and_nodes(admin, fake, no_background):
+    r = add_cluster(admin, tls_enabled=True, tls_verify=False, tls_client_cert="CERT",
+                    tls_client_key="-----BEGIN PRIVATE KEY-----secret")
+    assert r.status_code == 201, r.text
+    out = r.json()
+    assert out["seed"] == "10.0.0.11:6379" and out["tls_enabled"] and not out["tls_verify"]
+    assert len(out["discovered"]["nodes"]) == 6
+    assert "password" not in out and "password_enc" not in out
+    s = SessionLocal()
+    try:
+        c = s.get(Cluster, out["id"])
+        assert PW not in c.password_enc
+        assert "secret" not in c.tls_client_key_enc
+        assert main.sec.decrypt(c.password_enc) == PW
+        nodes = s.query(ClusterNode).filter_by(cluster_id=c.id).all()
+        assert len(nodes) == 6
+        assert c.created_by == "admin"
+    finally:
+        s.close()
+    assert out["id"] in manager.monitors
+    assert manager.monitors[out["id"]].cfg.password == PW
+
+
+@pytest.mark.parametrize("seed,expected", [
+    ("10.0.0.11:6379", ("10.0.0.11", 6379)),
+    ("10.0.0.11", ("10.0.0.11", 6379)),
+    ("redis://:pw@10.0.0.11:6379/", ("10.0.0.11", 6379)),
+    ("rediss://10.0.0.11:7000", ("10.0.0.11", 7000)),
+    ("[::1]:7001", ("::1", 7001)),
+])
+def test_seed_parsing(seed, expected):
+    assert main._split_seed(seed) == expected
+
+
+@pytest.mark.parametrize("seed", ["host:notaport", "host:0", "host:70000"])
+def test_bad_seed_rejected(admin, seed):
+    r = admin.post("/api/clusters/test", json={"name": "x", "seed": seed, "password": PW})
+    assert r.status_code == 400
+
+
+def test_create_requires_password_and_unique_name(admin, fake, no_background):
+    r = admin.post("/api/clusters", json={"name": "a", "seed": "10.0.0.11:6379"})
+    assert r.status_code == 400 and "Password is required" in r.json()["detail"]
+    assert add_cluster(admin, name="dup").status_code == 201
+    assert add_cluster(admin, name="dup").status_code == 409
+
+
+def test_create_fails_cleanly_when_discovery_fails(admin, fake, no_background):
+    for n in fake.nodes:
+        n["down"] = True
+    r = add_cluster(admin)
+    assert r.status_code == 400
+    assert admin.get("/api/clusters").json() == []
+
+
+def test_update_keeps_stored_password_when_blank(admin, fake, no_background):
+    cid = add_cluster(admin).json()["id"]
+    r = admin.put(f"/api/clusters/{cid}", json={"name": "renamed", "seed": "10.0.0.12:6379", "password": None})
+    assert r.status_code == 200, r.text
+    assert r.json()["name"] == "renamed" and r.json()["seed"] == "10.0.0.12:6379"
+    assert manager.monitors[cid].cfg.password == PW
+    r = admin.put(f"/api/clusters/{cid}", json={"name": "renamed", "seed": "10.0.0.12:6379", "password": "New-Pass-2!"})
+    assert manager.monitors[cid].cfg.password == "New-Pass-2!"
+    assert admin.put("/api/clusters/999", json={"name": "x", "seed": "a:1", "password": "p"}).status_code == 404
+
+
+def test_delete_cluster_cascades_nodes(admin, fake, no_background):
+    cid = add_cluster(admin).json()["id"]
+    assert admin.delete(f"/api/clusters/{cid}").status_code == 200
+    assert cid not in manager.monitors
+    s = SessionLocal()
+    try:
+        assert s.query(ClusterNode).count() == 0
+    finally:
+        s.close()
+    assert admin.delete(f"/api/clusters/{cid}").status_code == 404
+
+
+def test_list_state_history_and_node_endpoints(admin, fake, no_background):
+    import asyncio
+    cid = add_cluster(admin).json()["id"]
+    mon = manager.monitors[cid]
+    asyncio.run(mon.refresh())
+    asyncio.run(mon.refresh())
+
+    lst = admin.get("/api/clusters").json()
+    assert lst[0]["summary"]["health"] == "ok"
+    assert lst[0]["summary"]["node_count"] == 6
+
+    st = admin.get(f"/api/clusters/{cid}/state").json()
+    assert st["state"]["slots_covered"] == 16384
+    assert len(st["state"]["shards"]) == 3
+
+    hist = admin.get(f"/api/clusters/{cid}/history").json()
+    assert hist["fields"][0] == "ts" and len(hist["rows"]) == 2
+    assert len(hist["nodes"]) == 6
+    node_id = st["state"]["nodes"][0]["id"]
+    assert len(admin.get(f"/api/clusters/{cid}/history?node={node_id}").json()["rows"]) == 2
+    assert admin.get(f"/api/clusters/{cid}/nodes/unknown").status_code == 404
+    assert admin.get("/api/clusters/999/state").status_code == 404
+
+
+def test_failover_endpoint_promotes_replica_and_audits(admin, fake, no_background):
+    import asyncio
+    make_user(admin, "op", role="operator")
+    cid = add_cluster(admin).json()["id"]
+    mon = manager.monitors[cid]
+    asyncio.run(mon.refresh())
+    replica = fake.by_addr("10.0.0.14:6379")
+    login(admin, "op", "Str0ng-Password!")
+
+    r = admin.post(f"/api/clusters/{cid}/nodes/{replica['id']}/failover", json={"mode": ""})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"ok": True, "message": "10.0.0.14:6379 promoted to master"}
+    assert fake.failover_calls == [("10.0.0.14:6379", "")]
+    assert replica["role"] == "master"
+
+    login(admin)
+    entry = admin.get("/api/audit").json()[1]
+    assert entry["action"] == "failover" and entry["username"] == "op"
+    assert "10.0.0.14:6379 (graceful)" in entry["detail"]
+
+
+def test_failover_endpoint_rejects_master_and_bad_mode(admin, fake, no_background):
+    import asyncio
+    cid = add_cluster(admin).json()["id"]
+    asyncio.run(manager.monitors[cid].refresh())
+    master = fake.by_addr("10.0.0.11:6379")
+    r = admin.post(f"/api/clusters/{cid}/nodes/{master['id']}/failover", json={"mode": ""})
+    assert r.status_code == 400 and "not a replica" in r.json()["detail"]
+    r = admin.post(f"/api/clusters/{cid}/nodes/{master['id']}/failover", json={"mode": "nuke"})
+    assert r.status_code == 422
+    r = admin.post(f"/api/clusters/{cid}/nodes/nope/failover", json={"mode": ""})
+    assert r.status_code == 400
+    assert fake.failover_calls == []
+
+
+def test_persist_topology_updates_known_nodes(admin, fake, no_background):
+    cid = add_cluster(admin).json()["id"]
+    main.persist_topology(cid, [("10.0.0.11", 6379, "a"), ("10.0.0.99", 6379, "z")])
+    s = SessionLocal()
+    try:
+        rows = {(n.host, n.port): n.node_id for n in s.query(ClusterNode).filter_by(cluster_id=cid)}
+    finally:
+        s.close()
+    assert rows == {("10.0.0.11", 6379): "a", ("10.0.0.99", 6379): "z"}
+
+
+def test_clusters_reload_on_startup(fake, monkeypatch):
+    """Clusters saved in SQLite are loaded into the monitor when the app starts."""
+    from fastapi.testclient import TestClient
+    s = SessionLocal()
+    s.add(Cluster(name="saved", seed_host="10.0.0.11", seed_port=6379, password_enc=main.sec.encrypt(PW)))
+    s.commit()
+    s.close()
+    loaded = []
+    monkeypatch.setattr(manager, "set", lambda cfg: loaded.append(cfg))
+    with TestClient(main.app):
+        pass
+    assert [c.name for c in loaded] == ["saved"]
+    assert loaded[0].password == PW and isinstance(loaded[0], ConnConfig)
