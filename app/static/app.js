@@ -529,7 +529,7 @@ async function renderCluster(id) {
   await loadClusters();
   const c = S.clusters.find((x) => x.id === id);
   if (!c) { toast("Cluster not found", "error"); return go("/"); }
-  S.view = { id, tab: "topology", drawn: null };
+  S.view = { id, tab: "dashboard", drawn: null };
   shell(`<div class="page-head">
       <div class="grow"><h1>${esc(c.name)} ${envBadge(c)}</h1>
         <div class="sub mono">${esc(c.seed)}${c.username ? " · user " + esc(c.username) : ""}${c.tls_enabled ? " · 🔒 TLS" + (c.tls_verify ? "" : " (no verify)") : ""}</div></div>
@@ -540,9 +540,10 @@ async function renderCluster(id) {
     <div id="cissues"></div>
     <div id="copen"></div>
     <div class="tabs mt" id="ctabs">
-      ${["topology", "nodes", "info", "events", "config", ...(S.me.features?.explorer ? ["explorer"] : []), ...(S.me.features?.console ? ["console"] : [])].map((t) => `<button data-t="${t}" class="${t === "topology" ? "on" : ""}">${{ topology: "Topology & failover", nodes: "Node metrics", info: "Cluster info & health", events: "Events", config: "Configuration", explorer: "Data explorer", console: "CLI console" }[t]}</button>`).join("")}
+      ${["dashboard", "topology", "nodes", "info", "events", "config", ...(S.me.features?.explorer ? ["explorer"] : []), ...(S.me.features?.console ? ["console"] : [])].map((t) => `<button data-t="${t}" class="${t === "dashboard" ? "on" : ""}">${{ dashboard: "Dashboard", topology: "Topology & failover", nodes: "Node metrics", info: "Cluster info & health", events: "Events", config: "Configuration", explorer: "Data explorer", console: "CLI console" }[t]}</button>`).join("")}
     </div>
-    <div id="ctab"></div>
+    <div id="ctab" hidden></div>
+    <div id="cdash">
     <div class="kpis mt" id="ckpis"></div>
     <div class="grid g4 mt" id="charts">
       ${["ops", "mem", "clients", "net"].map((k) => `<div class="card chart-card"><h3><span>${{ ops: "Ops / sec", mem: "Memory used", clients: "Connected clients", net: "Network I/O" }[k]}</span><span class="cur" id="cur-${k}"></span></h3><div class="chart" id="ch-${k}"></div></div>`).join("")}
@@ -551,7 +552,8 @@ async function renderCluster(id) {
       <div class="card chart-card"><h3><span>Ops / sec per node</span></h3><div class="chart" id="ch-nodeops"></div><div class="legend" id="lg-nodeops"></div></div>
       <div class="card chart-card"><h3><span>Memory per node</span></h3><div class="chart" id="ch-nodemem"></div><div class="legend" id="lg-nodemem"></div></div>
     </div>
-    <div class="card mt"><h2>Hash slot distribution</h2><div id="slots"></div></div>`, "c" + id);
+    <div class="card mt"><h2>Hash slot distribution</h2><div id="slots"></div></div>
+    </div>`, "c" + id);
 
   if ($("#edit")) {
     $("#edit").onclick = () => clusterForm(c);
@@ -671,6 +673,12 @@ function drawClusterTab() {
   const st = S.cluster, el = $("#ctab");
   if (!st || !el) return;
   const tab = S.view.tab;
+  // The dashboard (stat tiles, charts, slot bar) is drawn on every update whatever the tab,
+  // so it is only shown or hidden here; its charts redraw themselves when they get a size.
+  const dash = $("#cdash");
+  if (dash) dash.hidden = tab !== "dashboard";
+  el.hidden = tab === "dashboard";
+  if (tab === "dashboard") return;
   // Console and explorer keep their own state: build them once, never on live updates.
   if (tab === "console" || tab === "explorer" || tab === "config") {
     if (S.view.drawn !== tab) { S.view.drawn = tab; ({ console: consoleTab, explorer: explorerTab, config: configTab })[tab](el, st); }
