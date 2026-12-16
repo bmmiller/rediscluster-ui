@@ -4,6 +4,18 @@ All notable changes to this project are listed here. This file is generated
 from the git history by `scripts/changelog.py`; do not edit it by hand.
 Versions follow calendar versioning: `vYYYY.MM.N`.
 
+## v2026.12.4 — 2026-12-16
+
+### Other
+
+- Clear stuck slots from the cluster page; highlight Promote to master ([`3da1b5a`](https://github.com/bmmiller/rediscluster-ui/commit/3da1b5a98c30e6680fc05056af857ca335e7fabb143e298f8475acbb7482f173))
+  - Cluster page lists slots left importing/migrating by an interrupted slot migration. Review and clear (operators) shows each slot's owner, its key count on every master and the exact commands, then runs CLUSTER SETSLOT <slot> STABLE on the marked nodes. Only slots whose keys are all on the owner are cleared; others are explained and left for redis-cli --cluster fix. Audited.
+  - API: GET /api/clusters/{id}/open-slots, POST .../open-slots/fix.
+  - Promote to master button is highlighted.
+  - Test that only admins can change roles, by any route.
+
+**Full diff:** [v2026.12.3...v2026.12.4](https://github.com/bmmiller/rediscluster-ui/compare/v2026.12.3...v2026.12.4)
+
 ## v2026.12.3 — 2026-12-15
 
 ### Fixed
