@@ -23,7 +23,7 @@ from . import security as sec
 from .config import settings
 from .db import AuditLog, Cluster, ClusterNode, User, audit, backend_name, db_session, get_db, init_db, utcnow
 from . import data_tools, mailer, node_config, webtls
-from .redis_monitor import ConnConfig, manager, parse_address_map, probe
+from .redis_monitor import ConnConfig, manager, parse_address_map, probe, public
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("rcm")
@@ -683,22 +683,30 @@ async def failover(cluster_id: int, node_id: str, body: FailoverIn, request: Req
     return result
 
 
+class KeepCopyIn(BaseModel):
+    slot: int
+    key_b64: str = Field(max_length=4096)
+    addr: str = Field(max_length=300)
+
+
 class OpenSlotsFixIn(BaseModel):
     slots: list[int] | None = None  # default: every stuck slot that is safe to clear
+    keep: list[KeepCopyIn] = []     # for stray keys whose copies differ: whose copy to keep
 
 
 @app.get("/api/clusters/{cluster_id}/open-slots")
 async def open_slots_plan(cluster_id: int, _: User = Depends(sec.require_role("operator"))):
     """Stuck (importing/migrating) slots, where their keys are, and what clearing them would do."""
-    return {"slots": await _monitor(cluster_id).plan_open_slots()}
+    return {"slots": public(await _monitor(cluster_id).plan_open_slots())}
 
 
 @app.post("/api/clusters/{cluster_id}/open-slots/fix")
 async def open_slots_fix(cluster_id: int, body: OpenSlotsFixIn, request: Request,
                          user: User = Depends(sec.require_role("operator")), db: Session = Depends(get_db)):
     mon = _monitor(cluster_id)
-    result = await mon.fix_open_slots(body.slots)
-    done = [str(r["slot"]) for r in result["results"] if r["ok"]]
+    result = public(await mon.fix_open_slots(body.slots, {(k.slot, k.key_b64): k.addr for k in body.keep}))
+    done = [str(r["slot"]) + "".join(f"; key {k['key'][:80]}: kept {k['kept']}, {k['message']}" for k in r["keys"])
+            for r in result["results"] if r["ok"]]
     skipped = [f"{r['slot']} ({r['message']})" for r in result["results"] if not r["ok"]]
     audit(db, user.username, "open_slots_cleared",
           f"{mon.cfg.name}: cleared {', '.join(done) or 'none'}" + (f"; not cleared: {'; '.join(skipped)}" if skipped else ""),

@@ -369,3 +369,7 @@ body[data-env="development"] { --env: var(--env-development); }
 .open-slots ul { margin: 6px 0 0; padding-left: 20px; color: var(--text); }
 .open-slots li { margin: 2px 0; }
 .open-slots .row button { color: var(--text); }
+.strays .copy { margin: 2px 0 6px; }
+.strays .copy .val { max-width: 340px; overflow-wrap: anywhere; opacity: .85; }
+.strays label.keep { display: flex; gap: 6px; align-items: center; margin: 3px 0; font-weight: 400; }
+.strays td:first-child { overflow-wrap: anywhere; max-width: 220px; }

@@ -16,6 +16,7 @@ def fake(monkeypatch):
     """Route every Redis connection made by the app to an in-memory cluster."""
     cluster = FakeCluster()
     monkeypatch.setattr(ClusterMonitor, "client", lambda self, h, p: cluster.client(h, p))
+    monkeypatch.setattr(ClusterMonitor, "raw_client", lambda self, h, p: cluster.raw_client(h, p))
     return cluster
 
 
@@ -233,6 +234,21 @@ def test_open_slots_api_needs_operator_and_is_audited(admin, fake, no_background
     assert r.status_code == 200 and r.json()["results"][0]["ok"] and r.json()["remaining"] == 0
     assert any(a["action"] == "open_slots_cleared" and "cleared 6261" in a["detail"]
                for a in admin.get("/api/audit").json())
+    # a stray copy that differs: keep it, via the API's keep list
+    from .test_monitor import keys_in_slot
+    [k] = keys_in_slot(12719, 1)
+    fake.put("10.0.0.13:6379", k, "owner")
+    fake.put("10.0.0.11:6379", k, "mine")
+    fake.nodes[0]["open_slots"] = [f"[12719-<-{fake.nodes[2]['id']}]"]
+    [p] = admin.get(f"/api/clusters/{cid}/open-slots").json()["slots"]
+    s = p["strays"][0]
+    assert s["status"] == "conflict" and "_dump" not in s["copies"][0]
+    r = admin.post(f"/api/clusters/{cid}/open-slots/fix",
+                   json={"keep": [{"slot": 12719, "key_b64": s["key_b64"], "addr": "10.0.0.11:6379"}]})
+    assert r.json()["results"][0]["ok"] and fake.nodes[2]["data"][k.encode()]["v"] == b"mine"
+    assert any(a["action"] == "open_slots_cleared" and f"key {k}: kept 10.0.0.11:6379" in a["detail"]
+               for a in admin.get("/api/audit").json())
+
     make_user(admin, "viewer1", role="viewer")
     v = TestClient(main.app)
     v.headers.update(CSRF)

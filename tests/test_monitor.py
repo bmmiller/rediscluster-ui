@@ -23,6 +23,7 @@ def fake():
 def mon(fake):
     m = ClusterMonitor(ConnConfig(cluster_id=1, name="t", seed_host="10.0.0.11", seed_port=6379, password="p"))
     m.client = fake.client
+    m.raw_client = fake.raw_client
     return m
 
 
@@ -317,26 +318,90 @@ def test_topology_keeps_asking_the_same_node(mon, fake):
     assert len(set(vias)) == 1 and vias[0] != "10.0.0.11:6379"
 
 
-def test_open_slots_plan_and_fix(mon, fake):
-    m0, m1, m2 = fake.nodes[:3]
-    m0["open_slots"] = [f"[6261-<-{m1['id']}]", f"[12719-<-{m2['id']}]"]
-    m1["open_slots"] = [f"[12719-<-{m2['id']}]"]
-    m1["slot_keys"] = {6261: 4}          # 6261's keys are on its owner (m1): safe
-    m0["slot_keys"] = {12719: 2}         # 12719 has keys on m0, which doesn't own it: not safe
-    plan = {p["slot"]: p for p in run(mon.plan_open_slots())}
-    assert plan[6261]["owner"] == "10.0.0.12:6379" and plan[6261]["safe"]
-    assert plan[6261]["commands"] == ["10.0.0.11:6379: CLUSTER SETSLOT 6261 STABLE"]
-    assert not plan[12719]["safe"] and "10.0.0.11:6379: 2" in plan[12719]["reason"]
-    assert len(plan[12719]["marks"]) == 2
+def keys_in_slot(slot, n):
+    """n distinct key names that hash to the given slot (via a shared hash tag)."""
+    from redis.crc import key_slot
+    tag = next(f"t{i}" for i in range(10**6) if key_slot(f"t{i}".encode()) == slot)
+    return [f"{{{tag}}}:k{i}" for i in range(n)]
+
+
+def test_open_slots_without_stray_keys_are_just_cleared(mon, fake):
+    m0, m1 = fake.nodes[:2]
+    m0["open_slots"] = [f"[6261-<-{m1['id']}]"]
+    m1["slot_keys"] = {6261: 4}  # its keys are on its owner (m1)
+    plan = run(mon.plan_open_slots())
+    assert plan[0]["owner"] == "10.0.0.12:6379" and plan[0]["safe"] and plan[0]["strays"] == []
+    assert plan[0]["commands"] == ["10.0.0.11:6379: CLUSTER SETSLOT 6261 STABLE"]
     assert mon.state["open_slots"][0]["state"] == "importing"
-
     res = run(mon.fix_open_slots())
-    by = {r["slot"]: r for r in res["results"]}
-    assert by[6261]["ok"] and not by[12719]["ok"]
-    assert m0["setslot_calls"] == [6261] and "setslot_calls" not in m1  # nothing touched for 12719
-    assert res["remaining"] == 2  # 12719 still open on two nodes
-
-    m0["slot_keys"] = {}  # keys moved away: now safe
-    res = run(mon.fix_open_slots([12719]))
-    assert res["results"][0]["ok"] and res["remaining"] == 0
+    assert res["results"][0]["ok"] and res["remaining"] == 0 and m0["setslot_calls"] == [6261]
     assert run(mon.refresh())["health"] == "ok"
+
+
+def test_stray_keys_resolved_then_marks_cleared(mon, fake):
+    """What a restart from an old snapshot leaves: keys of 12719 (owned by m2) on m0 and m1,
+    which Redis then marks importing."""
+    m0, m1, m2 = fake.nodes[:3]
+    o0, o1, o2 = (f"{n['host']}:{n['port']}" for n in (m0, m1, m2))
+    dup, missing, diff = keys_in_slot(12719, 3)
+    fake.put(o2, dup, "same")
+    fake.put(o0, dup, "same")              # identical to the owner's: delete
+    fake.put(o0, missing, "only-here", 5000)  # the owner lacks it: move, with its TTL
+    fake.put(o2, diff, "owner-value")
+    fake.put(o1, diff, "newer-value")      # differs: the caller chooses
+    for n in (m0, m1):
+        n["open_slots"] = [f"[12719-<-{m2['id']}]"]
+
+    [p] = run(mon.plan_open_slots())
+    assert p["safe"], p["reason"]
+    st = {s["key"]: s for s in p["strays"]}
+    assert st[dup]["status"] == "duplicate" and st[missing]["status"] == "missing"
+    assert st[diff]["status"] == "conflict" and st[diff]["default"] == o2
+    assert {c["addr"]: c["preview"] for c in st[diff]["copies"]} == {o2: "owner-value", o1: "newer-value"}
+    assert st[missing]["copies"][0]["ttl_ms"] == 5000 and st[missing]["default"] == o0
+
+    res = run(mon.fix_open_slots(keep={(12719, st[diff]["key_b64"]): o1}))
+    r = res["results"][0]
+    assert r["ok"], r and res["remaining"] == 0
+    assert {k["key"]: k["kept"] for k in r["keys"]} == {dup: o2, missing: o0, diff: o1}
+    owner = m2["data"]
+    assert owner[dup.encode()]["v"] == b"same" and owner[missing.encode()]["v"] == b"only-here"
+    assert owner[missing.encode()]["pttl"] == 5000 and owner[diff.encode()]["v"] == b"newer-value"
+    assert m0["data"] == {} and m1["data"] == {}  # no stray copies left
+    assert m0["setslot_calls"] == [12719] and m1["setslot_calls"] == [12719]
+    assert run(mon.refresh())["health"] == "ok"
+
+
+def test_conflict_keeps_the_owners_copy_by_default(mon, fake):
+    m0, m2 = fake.nodes[0], fake.nodes[2]
+    [k] = keys_in_slot(12719, 1)
+    fake.put("10.0.0.13:6379", k, "owner-value")
+    fake.put("10.0.0.11:6379", k, "old-value")
+    m0["open_slots"] = [f"[12719-<-{m2['id']}]"]
+    r = run(mon.fix_open_slots())["results"][0]
+    assert r["ok"] and r["keys"][0]["kept"] == "10.0.0.13:6379"
+    assert m2["data"][k.encode()]["v"] == b"owner-value" and "restores" not in m2 and m0["data"] == {}
+
+
+def test_stray_keys_on_an_unmarked_node_are_left_alone(mon, fake):
+    """Without the importing mark a node won't serve the key (MOVED), so nothing is touched."""
+    m0, m1, m2 = fake.nodes[:3]
+    [k] = keys_in_slot(6261, 1)
+    fake.put("10.0.0.13:6379", k, "stray")  # m2 holds a key of m1's slot, unmarked
+    m0["open_slots"] = [f"[6261-<-{m1['id']}]"]
+    [p] = run(mon.plan_open_slots())
+    assert not p["safe"] and "Could not read" in p["reason"]
+    r = run(mon.fix_open_slots())["results"][0]
+    assert not r["ok"] and "setslot_calls" not in m0 and m2["data"]
+
+
+def test_too_many_stray_keys_are_left_to_redis_cli(mon, fake, monkeypatch):
+    import app.redis_monitor as rm
+    monkeypatch.setattr(rm, "MAX_STRAY_KEYS", 2)
+    m0, m2 = fake.nodes[0], fake.nodes[2]
+    for k in keys_in_slot(12719, 3):
+        fake.put("10.0.0.11:6379", k, "x")
+    m0["open_slots"] = [f"[12719-<-{m2['id']}]"]
+    [p] = run(mon.plan_open_slots())
+    assert not p["safe"] and "too many" in p["reason"]
+

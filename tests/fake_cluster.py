@@ -105,6 +105,13 @@ class FakeCluster:
     def client(self, host, port):
         return FakeClient(self, f"{host}:{port}")
 
+    def raw_client(self, host, port):
+        return FakeNodeRaw(self, f"{host}:{port}")
+
+    def put(self, addr, key, value, pttl=-1):
+        """Store a string key on one node, whether or not that node owns its slot."""
+        self.by_addr(addr).setdefault("data", {})[_b(key)] = {"type": "string", "v": _b(value), "pttl": pttl}
+
 
 class FakeClient:
     def __init__(self, cluster, addr):
@@ -127,7 +134,8 @@ class FakeClient:
         if cmd == ("CLUSTER", "INFO"):
             return self.cluster.cluster_info()
         if cmd[:2] == ("CLUSTER", "COUNTKEYSINSLOT"):
-            return n.get("slot_keys", {}).get(int(cmd[2]), 0)
+            slot = int(cmd[2])
+            return n.get("slot_keys", {}).get(slot, 0) + sum(1 for k in n.get("data", {}) if key_slot(k) == slot)
         if cmd[:2] == ("CLUSTER", "SETSLOT") and str(cmd[3]).upper() == "STABLE":
             n["open_slots"] = [t for t in n.get("open_slots", []) if not t.startswith(f"[{int(cmd[2])}-")]
             n.setdefault("setslot_calls", []).append(int(cmd[2]))
@@ -324,3 +332,58 @@ class FakeRawClient:
         if cmd == "XRANGE":
             return [[eid, [x for kv in f.items() for x in kv]] for eid, f in v][: int(a[4])]
         raise ResponseError(f"unknown command '{cmd}'")
+
+
+class FakeNodeRaw:
+    """One node's own keyspace (node["data"]), with Redis Cluster's redirect rules: a key in a
+    slot the node doesn't own is served only after ASKING, and only while the node marks that
+    slot importing. Enough for resolving stray keys: GETKEYSINSLOT, DUMP, PTTL, TYPE, GETRANGE,
+    DEL and RESTORE."""
+
+    def __init__(self, cluster, addr):
+        self.cluster, self.addr, self.asking = cluster, addr, False
+
+    def pipeline(self, transaction=False):
+        return FakePipeline(self)
+
+    async def execute_command(self, *args):
+        n = self.cluster.by_addr(self.addr)
+        if n["down"]:
+            raise RedisConnectionError(f"Error connecting to {self.addr}")
+        cmd = _b(args[0]).decode().upper()
+        a = [_b(x) for x in args[1:]]
+        asking, self.asking = self.asking, False
+        if cmd == "ASKING":
+            self.asking = True
+            return b"OK"
+        d = n.setdefault("data", {})
+        if cmd == "CLUSTER" and a[0].upper() == b"GETKEYSINSLOT":
+            return [k for k in sorted(d) if key_slot(k) == int(a[1])][: int(a[2])]
+        key = a[0]
+        slot = key_slot(key)
+        owns = n["role"] == "master" and n["slots"] and n["slots"][0] <= slot <= n["slots"][1]
+        importing = any(t.startswith(f"[{slot}-<-") for t in n.get("open_slots", []))
+        if not owns and not (asking and importing):
+            o = next(m for m in self.cluster.nodes if m["role"] == "master" and m["slots"][0] <= slot <= m["slots"][1])
+            raise MovedError(f"{slot} {o['host']}:{o['port']}")
+        e = d.get(key)
+        if cmd == "DUMP":
+            return None if e is None else b"DUMP:" + e["type"].encode() + b":" + e["v"]
+        if cmd == "PTTL":
+            return -2 if e is None else e["pttl"]
+        if cmd == "TYPE":
+            return (e["type"] if e else "none").encode()
+        if cmd == "GETRANGE":
+            if e and e["type"] != "string":
+                raise ResponseError("WRONGTYPE Operation against a key holding the wrong kind of value")
+            return e["v"][int(a[1]):int(a[2]) + 1] if e else b""
+        if cmd == "DEL":
+            return int(d.pop(key, None) is not None)
+        if cmd == "RESTORE":
+            if key in d and b"REPLACE" not in [x.upper() for x in a[3:]]:
+                raise ResponseError("BUSYKEY Target key name already exists.")
+            _, typ, v = a[2].split(b":", 2)
+            d[key] = {"type": typ.decode(), "v": v, "pttl": int(a[1]) or -1}
+            n.setdefault("restores", []).append(key)
+            return b"OK"
+        raise NotImplementedError(cmd)

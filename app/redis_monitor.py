@@ -1,5 +1,7 @@
 """Redis Cluster discovery, live monitoring and failover."""
 import asyncio
+import base64
+import hashlib
 import logging
 import os
 import re
@@ -233,6 +235,22 @@ def summarize_info(info: dict, prev: dict | None, now: float) -> dict:
 
 
 OPEN_SLOT_RE = re.compile(r"^\[(\d+)-([<>])-([0-9A-Za-z]+)\]$")
+
+
+MAX_STRAY_KEYS = 100  # stray keys per slot that the stuck-slot fix resolves itself
+
+
+def _show(b: bytes) -> str:
+    return bytes(b).decode("utf-8", "backslashreplace")
+
+
+def public(obj):
+    """Drop internal ("_"-prefixed) fields, such as DUMP payloads, before returning to a client."""
+    if isinstance(obj, dict):
+        return {k: public(v) for k, v in obj.items() if not k.startswith("_")}
+    if isinstance(obj, list):
+        return [public(v) for v in obj]
+    return obj
 
 
 def find_open_slots(nodes: list[dict]) -> list[dict]:
@@ -642,12 +660,17 @@ class ClusterMonitor:
         return None
 
     async def plan_open_slots(self) -> list[dict]:
-        """For each stuck slot: its owner, where its keys are, and whether clearing the marks
-        (CLUSTER SETSLOT <slot> STABLE on each marked node) is lossless. It is when every key
-        of the slot is on the owner, so nothing has to move."""
+        """For each stuck slot: its owner, where its keys are, and what clearing it takes.
+
+        Clearing runs CLUSTER SETSLOT <slot> STABLE on each marked node. Keys of the slot on a
+        node that doesn't own it ("stray" keys, typically from an old snapshot loaded at restart,
+        which is also what makes Redis mark the slot importing) are resolved first, key by key:
+        a copy identical to the owner's is deleted, a key the owner lacks is moved to it, and
+        for copies that differ the caller picks which one to keep (the owner's by default)."""
         await self.refresh()
         entries = self.state.get("open_slots", [])
         nodes = {n["id"]: n for n in self.state.get("nodes", [])}
+        by_addr = {n["addr"]: n for n in nodes.values()}
         plan = []
         for slot in sorted({e["slot"] for e in entries}):
             marks = [e for e in entries if e["slot"] == slot]
@@ -665,23 +688,96 @@ class ClusterMonitor:
                     keys[n["addr"]] = None
             unknown = [a for a, k in keys.items() if k is None]
             stray = {a: k for a, k in keys.items() if k and (owner is None or a != owner["addr"])}
+            strays, reason = [], ""
             if owner is None:
                 reason = "No master owns this slot. Use redis-cli --cluster fix."
             elif unknown:
                 reason = "Could not count the slot's keys on " + ", ".join(unknown) + "."
+            elif sum(stray.values()) > MAX_STRAY_KEYS:
+                reason = (f"{sum(stray.values())} keys are on nodes that don't own the slot, too many to "
+                          "resolve here. Use redis-cli --cluster fix.")
             elif stray:
-                reason = ("Keys are on a node that doesn't own the slot (" +
-                          ", ".join(f"{a}: {k}" for a, k in stray.items()) +
-                          "). They have to be moved first: use redis-cli --cluster fix.")
-            else:
-                reason = ""
+                try:
+                    strays = await self._stray_keys(slot, owner, [by_addr[a] for a in stray])
+                    found = sum(1 for s in strays for c in s["copies"] if not c["owner"])
+                    if found != sum(stray.values()):
+                        reason = "The slot's keys changed while they were being checked. Check again."
+                except RedisError as e:
+                    reason = (f"Could not read the keys on the nodes that don't own the slot ({e}). "
+                              "Use redis-cli --cluster fix.")
             plan.append({"slot": slot, "owner": owner["addr"] if owner else None, "keys": keys,
-                         "marks": marks, "safe": not reason, "reason": reason,
+                         "marks": marks, "strays": strays, "safe": not reason, "reason": reason,
                          "commands": [f"{e['addr']}: CLUSTER SETSLOT {slot} STABLE" for e in marks]})
         return plan
 
-    async def fix_open_slots(self, slots: list[int] | None = None) -> dict:
-        """Clear the marks of the stuck slots that plan_open_slots finds safe to clear."""
+    async def _read_copy(self, n: dict, key: bytes) -> dict | None:
+        """One node's copy of a key. ASKING (one-shot, so before each command, all on one
+        connection) lets a node that marks the slot importing serve a key it doesn't own."""
+        async with self.raw_client(n["addr_host"], n["addr_port"]).pipeline(transaction=False) as p:
+            for cmd in (("DUMP", key), ("PTTL", key), ("TYPE", key), ("GETRANGE", key, 0, 119)):
+                p.execute_command("ASKING")
+                p.execute_command(*cmd)
+            r = await p.execute(raise_on_error=False)
+        dump, pttl, typ, head = r[1], r[3], r[5], r[7]
+        for x in (r[0], dump, pttl, typ):
+            if isinstance(x, Exception):
+                raise x
+        if dump is None:
+            return None
+        typ = typ.decode() if isinstance(typ, bytes) else str(typ)
+        return {"addr": n["addr"], "type": typ, "ttl_ms": int(pttl) if int(pttl) > 0 else None,
+                "digest": hashlib.sha256(bytes(dump)).hexdigest()[:10],
+                "preview": _show(head) if typ == "string" and isinstance(head, bytes) else None,
+                "_dump": bytes(dump), "_pttl": int(pttl)}
+
+    async def _stray_keys(self, slot: int, owner: dict, holders: list[dict]) -> list[dict]:
+        names: dict[bytes, list[dict]] = {}
+        for n in holders:
+            ks = await self.raw_client(n["addr_host"], n["addr_port"]).execute_command(
+                "CLUSTER", "GETKEYSINSLOT", slot, MAX_STRAY_KEYS)
+            for k in ks:
+                names.setdefault(bytes(k), []).append(n)
+        out = []
+        for key in sorted(names):
+            own = await self._read_copy(owner, key)
+            copies = [c for c in [own] + [await self._read_copy(n, key) for n in names[key]] if c]
+            for c in copies:
+                c["owner"] = c["addr"] == owner["addr"]
+            others = [c for c in copies if not c["owner"]]
+            if not others:
+                continue
+            same = len({c["digest"] for c in copies}) == 1
+            out.append({"key": _show(key), "key_b64": base64.b64encode(key).decode(), "_key": key,
+                        "status": ("duplicate" if own else "missing") if same else "conflict",
+                        "copies": copies, "default": owner["addr"] if own else others[0]["addr"]})
+        return out
+
+    async def _resolve_stray(self, owner: dict, s: dict, keep: str | None) -> dict:
+        copies = {c["addr"]: c for c in s["copies"]}
+        win = copies.get(keep) or copies[s["default"]]
+        own = copies.get(owner["addr"])
+        done = []
+        if not win["owner"] and (own is None or own["digest"] != win["digest"]):
+            args = ["RESTORE", s["_key"], max(win["_pttl"], 0), win["_dump"]] + (["REPLACE"] if own else [])
+            await self.raw_client(owner["addr_host"], owner["addr_port"]).execute_command(*args)
+            done.append(f"{'replaced' if own else 'copied'} on the owner with the copy from {win['addr']}")
+        nodes = {n["addr"]: n for n in self.state.get("nodes", [])}
+        for c in s["copies"]:
+            if c["owner"]:
+                continue
+            n = nodes[c["addr"]]
+            async with self.raw_client(n["addr_host"], n["addr_port"]).pipeline(transaction=False) as p:
+                p.execute_command("ASKING")
+                p.execute_command("DEL", s["_key"])
+                await p.execute()
+        done.append("deleted on " + ", ".join(c["addr"] for c in s["copies"] if not c["owner"]))
+        return {"key": s["key"], "status": s["status"], "kept": win["addr"], "message": "; ".join(done)}
+
+    async def fix_open_slots(self, slots: list[int] | None = None,
+                             keep: dict[tuple[int, str], str] | None = None) -> dict:
+        """Resolve stray keys, then clear the marks, for the slots plan_open_slots finds safe.
+        keep maps (slot, key_b64) to the address whose copy wins when copies differ."""
+        keep = keep or {}
         plan = await self.plan_open_slots()
         nodes = {n["id"]: n for n in self.state.get("nodes", [])}
         results = []
@@ -689,17 +785,24 @@ class ClusterMonitor:
             if slots is not None and p["slot"] not in slots:
                 continue
             if not p["safe"]:
-                results.append({"slot": p["slot"], "ok": False, "message": p["reason"]})
+                results.append({"slot": p["slot"], "ok": False, "message": p["reason"], "keys": []})
                 continue
-            errors = []
-            for e in p["marks"]:
-                n = nodes.get(e["node_id"])
+            owner = next(n for n in nodes.values() if n["addr"] == p["owner"])
+            errors, done = [], []
+            for s in p["strays"]:
                 try:
-                    await self.client(n["addr_host"], n["addr_port"]).execute_command(
-                        "CLUSTER", "SETSLOT", p["slot"], "STABLE")
-                except Exception as ex:  # noqa: BLE001
-                    errors.append(f"{e['addr']}: {ex}")
-            results.append({"slot": p["slot"], "ok": not errors,
+                    done.append(await self._resolve_stray(owner, s, keep.get((p["slot"], s["key_b64"]))))
+                except RedisError as ex:
+                    errors.append(f"key {s['key']}: {ex}")
+            if not errors:  # marks only go once no stray key is left
+                for e in p["marks"]:
+                    n = nodes.get(e["node_id"])
+                    try:
+                        await self.client(n["addr_host"], n["addr_port"]).execute_command(
+                            "CLUSTER", "SETSLOT", p["slot"], "STABLE")
+                    except Exception as ex:  # noqa: BLE001
+                        errors.append(f"{e['addr']}: {ex}")
+            results.append({"slot": p["slot"], "ok": not errors, "keys": done,
                             "message": "; ".join(errors) or f"cleared on {', '.join(e['addr'] for e in p['marks'])}"})
         await self.refresh()
         return {"results": results, "remaining": len(self.state.get("open_slots", []))}

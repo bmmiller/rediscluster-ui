@@ -787,30 +787,56 @@ async function openSlotsDialog() {
   catch (e) { body.innerHTML = `<div class="error-box">${esc(e.message)}</div>`; return; }
   if (!plan.length) { body.innerHTML = `<div class="ok-box">No stuck slots any more.</div>`; return; }
   const safe = plan.filter((p) => p.safe);
-  body.innerHTML = `<p>Each slot below is marked as <i>importing</i> or <i>migrating</i> on some nodes, left over from a slot
-      migration that never finished. Clearing runs <code>CLUSTER SETSLOT &lt;slot&gt; STABLE</code> on each marked node: the
-      marks go, no keys move and the slot stays with its owner. A slot is only cleared when all of its keys are already on
-      its owner, so nothing is lost.</p>
+  const strayCount = safe.reduce((n, p) => n + p.strays.length, 0);
+  const copyLine = (c) => `<div class="copy"><span class="mono">${esc(c.addr)}</span>${c.owner ? ` <span class="badge">owner</span>` : ""}
+      <span class="small muted">${esc(c.type)}${c.ttl_ms ? ` · expires in ${fmt.dur(c.ttl_ms / 1000)}` : ""} · ${esc(c.digest)}</span>
+      ${c.preview != null ? `<div class="mono small val">${esc(c.preview)}</div>` : ""}</div>`;
+  const strayRows = (p) => p.strays.map((s) => {
+    const others = s.copies.filter((c) => !c.owner).map((c) => c.addr).join(", ");
+    let action;
+    if (s.status === "duplicate") action = `Same value as the owner's: delete the copy on ${esc(others)}.`;
+    else if (s.status === "missing") action = `Only on ${esc(others)}: move it to the owner, <span class="mono">${esc(p.owner)}</span>.`;
+    else action = `<div>The copies differ. Keep:</div>` + s.copies.map((c) => `<label class="keep"><input type="radio" name="keep-${p.slot}-${esc(s.key_b64)}"
+        data-slot="${p.slot}" data-key="${esc(s.key_b64)}" value="${esc(c.addr)}" ${c.addr === s.default ? "checked" : ""}>
+        <span class="mono">${esc(c.addr)}</span>${c.owner ? " (owner; what clients read now)" : ""}</label>`).join("");
+    return `<tr><td class="mono">${esc(s.key)}</td><td>${s.copies.map(copyLine).join("")}</td>
+      <td><span class="badge ${s.status === "conflict" ? "warn" : ""}">${{ duplicate: "duplicate", missing: "not on owner", conflict: "differs" }[s.status]}</span></td>
+      <td class="small">${action}</td></tr>`;
+  }).join("");
+  body.innerHTML = `<p>Each slot below is marked as <i>importing</i> or <i>migrating</i> on some nodes. Clearing runs
+      <code>CLUSTER SETSLOT &lt;slot&gt; STABLE</code> on each marked node, so the slot stays with its owner.</p>
+    ${strayCount ? `<p>Some slots also have <b>stray keys</b>: copies on a node that doesn't own the slot. Clients never
+      read those. This usually means a master loaded an old snapshot when it restarted, and Redis then marks the slot
+      importing again on every restart. Each stray key is resolved first: a copy identical to the owner's is deleted,
+      a key the owner doesn't have is moved to it, and where the copies differ you choose which to keep.
+      Turning on <code>appendonly yes</code> stops old snapshots bringing keys back.</p>` : ""}
     <div class="table-wrap"><table class="rtable"><thead><tr><th>Slot</th><th>Owner</th><th>Marks</th><th>Keys in slot</th><th>Action</th></tr></thead><tbody>
     ${plan.map((p) => `<tr><td><b>${p.slot}</b></td><td class="mono">${esc(p.owner || "none")}</td>
       <td>${p.marks.map((k) => `<div class="small"><span class="mono">${esc(k.addr)}</span> ${k.state === "importing" ? "importing from" : "migrating to"} <span class="mono">${esc(k.peer_addr)}</span></div>`).join("")}</td>
       <td class="small">${Object.entries(p.keys).map(([a, k]) => `<div class="nowrap"><span class="mono">${esc(a)}</span> <b>${k === null ? "?" : fmt.num(k)}</b></div>`).join("")}</td>
-      <td>${p.safe ? `<span class="badge ok">clear</span><div class="small mono muted">${p.commands.map(esc).join("<br>")}</div>`
+      <td>${p.safe ? `<span class="badge ok">${p.strays.length ? `resolve ${p.strays.length} key${p.strays.length === 1 ? "" : "s"}, then clear` : "clear"}</span>
+                       <div class="small mono muted">${p.commands.map(esc).join("<br>")}</div>`
                    : `<span class="badge warn">skip</span><div class="small">${esc(p.reason)}</div>`}</td></tr>`).join("")}
     </tbody></table></div>
-    ${safe.length < plan.length ? `<div class="warn-box">${plan.length - safe.length} slot(s) can't be cleared safely here; their keys have to be moved first. Run <code>redis-cli --cluster fix &lt;any node&gt;</code> for those.</div>` : ""}
+    ${safe.filter((p) => p.strays.length).map((p) => `<h3 class="mt">Stray keys in slot ${p.slot}</h3>
+      <div class="table-wrap"><table class="rtable strays"><thead><tr><th>Key</th><th>Copies</th><th>Status</th><th>What happens</th></tr></thead>
+      <tbody>${strayRows(p)}</tbody></table></div>`).join("")}
+    ${safe.length < plan.length ? `<div class="warn-box">${plan.length - safe.length} slot(s) can't be handled here. Run <code>redis-cli --cluster fix &lt;any node&gt;</code> for those.</div>` : ""}
     <div id="ores"></div>`;
   $(".modal-foot", m.el).innerHTML = `<button data-no>Cancel</button>
-    <button class="primary" data-go ${safe.length ? "" : "disabled"}>Clear ${safe.length} slot${safe.length === 1 ? "" : "s"}</button>`;
+    <button class="primary" data-go ${safe.length ? "" : "disabled"}>${strayCount ? `Resolve ${strayCount} key${strayCount === 1 ? "" : "s"} and clear` : "Clear"} ${safe.length} slot${safe.length === 1 ? "" : "s"}</button>`;
   $("[data-no]", m.el).onclick = () => m.close();
   $("[data-go]", m.el).onclick = async (e) => {
     e.target.disabled = true;
+    const keep = $$("input[type=radio][data-key]:checked", m.el).map((r) => ({ slot: +r.dataset.slot, key_b64: r.dataset.key, addr: r.value }));
     try {
-      const r = await api("POST", `/api/clusters/${S.view.id}/open-slots/fix`, { slots: safe.map((p) => p.slot) });
+      const r = await api("POST", `/api/clusters/${S.view.id}/open-slots/fix`, { slots: safe.map((p) => p.slot), keep });
       const failed = r.results.filter((x) => !x.ok);
+      const keys = r.results.reduce((n, x) => n + x.keys.length, 0);
       if (!failed.length) {
         m.close();
-        toast(`Cleared ${r.results.length} stuck slot${r.results.length === 1 ? "" : "s"}` + (r.remaining ? `; ${r.remaining} mark(s) remain` : ""), "ok", 7000);
+        toast(`Cleared ${r.results.length} stuck slot${r.results.length === 1 ? "" : "s"}` + (keys ? `, resolved ${keys} stray key${keys === 1 ? "" : "s"}` : "")
+          + (r.remaining ? `; ${r.remaining} mark(s) remain` : ""), "ok", 7000);
       } else {
         $("#ores", m.el).innerHTML = `<div class="error-box">${failed.map((x) => `Slot ${x.slot}: ${esc(x.message)}`).join("<br>")}</div>`;
       }
