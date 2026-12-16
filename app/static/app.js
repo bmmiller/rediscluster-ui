@@ -539,7 +539,11 @@ async function renderCluster(id) {
     <div id="cerr"></div>
     <div id="cissues"></div>
     <div id="copen"></div>
-    <div class="kpis" id="ckpis"></div>
+    <div class="tabs mt" id="ctabs">
+      ${["topology", "nodes", "info", "events", "config", ...(S.me.features?.explorer ? ["explorer"] : []), ...(S.me.features?.console ? ["console"] : [])].map((t) => `<button data-t="${t}" class="${t === "topology" ? "on" : ""}">${{ topology: "Topology & failover", nodes: "Node metrics", info: "Cluster info & health", events: "Events", config: "Configuration", explorer: "Data explorer", console: "CLI console" }[t]}</button>`).join("")}
+    </div>
+    <div id="ctab"></div>
+    <div class="kpis mt" id="ckpis"></div>
     <div class="grid g4 mt" id="charts">
       ${["ops", "mem", "clients", "net"].map((k) => `<div class="card chart-card"><h3><span>${{ ops: "Ops / sec", mem: "Memory used", clients: "Connected clients", net: "Network I/O" }[k]}</span><span class="cur" id="cur-${k}"></span></h3><div class="chart" id="ch-${k}"></div></div>`).join("")}
     </div>
@@ -547,11 +551,7 @@ async function renderCluster(id) {
       <div class="card chart-card"><h3><span>Ops / sec per node</span></h3><div class="chart" id="ch-nodeops"></div><div class="legend" id="lg-nodeops"></div></div>
       <div class="card chart-card"><h3><span>Memory per node</span></h3><div class="chart" id="ch-nodemem"></div><div class="legend" id="lg-nodemem"></div></div>
     </div>
-    <div class="card mt"><h2>Hash slot distribution</h2><div id="slots"></div></div>
-    <div class="tabs mt" id="ctabs">
-      ${["topology", "nodes", "info", "events", "config", ...(S.me.features?.explorer ? ["explorer"] : []), ...(S.me.features?.console ? ["console"] : [])].map((t) => `<button data-t="${t}" class="${t === "topology" ? "on" : ""}">${{ topology: "Topology & failover", nodes: "Node metrics", info: "Cluster info & health", events: "Events", config: "Configuration", explorer: "Data explorer", console: "CLI console" }[t]}</button>`).join("")}
-    </div>
-    <div id="ctab"></div>`, "c" + id);
+    <div class="card mt"><h2>Hash slot distribution</h2><div id="slots"></div></div>`, "c" + id);
 
   if ($("#edit")) {
     $("#edit").onclick = () => clusterForm(c);
