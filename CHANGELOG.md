@@ -4,6 +4,21 @@ All notable changes to this project are listed here. This file is generated
 from the git history by `scripts/changelog.py`; do not edit it by hand.
 Versions follow calendar versioning: `vYYYY.MM.N`.
 
+## v2026.12.7 — 2026-12-16
+
+### Maintenance
+
+- Bump docker/setup-qemu-action from 3 to 4 ([`a55e7dc`](https://github.com/bmmiller/rediscluster-ui/commit/a55e7dc1bfe6a6a80822d4b4d8cb0e7aef42a58b55494347376b5063f97490ee))
+  - [Release notes](https://github.com/docker/setup-qemu-action/releases)
+  - [Commits](https://github.com/docker/setup-qemu-action/compare/v3...v4)
+
+### Other
+
+- Show why a cluster is degraded at the top of its page ([`6debd0e`](https://github.com/bmmiller/rediscluster-ui/commit/6debd0ef3bd1936d6d6b9c2bdaeb6f55c836dca844c8cf4355901b68c2525441))
+- Release: pull the build's images from Google's Docker Hub mirror ([`c44e2eb`](https://github.com/bmmiller/rediscluster-ui/commit/c44e2ebc48bc87737b986514f37f93921a3b254995a5b811463890cf2b4ca1f8))
+
+**Full diff:** [v2026.12.6...v2026.12.7](https://github.com/bmmiller/rediscluster-ui/compare/v2026.12.6...v2026.12.7)
+
 ## v2026.12.6 — 2026-12-16
 
 ### Other
