@@ -4,6 +4,17 @@ All notable changes to this project are listed here. This file is generated
 from the git history by `scripts/changelog.py`; do not edit it by hand.
 Versions follow calendar versioning: `vYYYY.MM.N`.
 
+## v2026.12.6 — 2026-12-16
+
+### Other
+
+- Clear stuck slots: resolve stray keys first ([`064339f`](https://github.com/bmmiller/rediscluster-ui/commit/064339f94db114fdea4047443400ed28f60591bb685f2c39088860720e12703d))
+  - identical: the stray copy is deleted
+  - not on the owner: moved there (DUMP/RESTORE, TTL kept), then deleted
+  - different: the operator picks which copy to keep (owner's by default)
+
+**Full diff:** [v2026.12.5...v2026.12.6](https://github.com/bmmiller/rediscluster-ui/compare/v2026.12.5...v2026.12.6)
+
 ## v2026.12.5 — 2026-12-16
 
 ### Other
