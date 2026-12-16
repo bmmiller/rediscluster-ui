@@ -60,6 +60,8 @@ class Cluster(Base):
     address_map: Mapped[str | None] = mapped_column(Text, nullable=True)
     # production | test | development, or unset: colours the cluster in the UI
     environment: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # seconds between polls; None means POLL_INTERVAL
+    poll_interval: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
     nodes: Mapped[list["ClusterNode"]] = relationship(

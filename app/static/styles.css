@@ -39,6 +39,8 @@ h1 { font-size: 22px; margin: 0; } h2 { font-size: 16px; margin: 0 0 12px; } h3 
 .nav a:hover { background: var(--panel-2); text-decoration: none; }
 .nav a.active { background: var(--info-bg); color: var(--link); font-weight: 600; }
 .nav .navsec { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; padding-top: 14px; }
+.nav .navgroup { display: flex; align-items: center; gap: 8px; padding: 7px 10px 3px; color: var(--muted); font-weight: 600; }
+.nav a.sub { padding-left: 30px; }
 .nav .cl-link { font-size: 13px; }
 .sidebar .footer { margin-top: auto; border-top: 1px solid var(--border); padding-top: 10px; display: flex; flex-direction: column; gap: 6px; }
 .userchip { display: flex; align-items: center; gap: 8px; padding: 4px 8px; }
@@ -366,6 +368,16 @@ body[data-env="development"] { --env: var(--env-development); }
 .node .promote .mono { font-size: 11px; overflow-wrap: anywhere; }
 
 /* stuck slots panel on the cluster page */
+/* settings page */
+.settings-card { max-width: 720px; }
+.poll-table { width: 100%; border-collapse: collapse; margin-top: 6px; }
+.poll-table td { padding: 7px 6px; border-top: 1px solid var(--border); vertical-align: middle; }
+.poll-table td.name { width: 100%; overflow-wrap: anywhere; }
+.poll-table td.state { min-width: 56px; }
+.stepper { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
+.stepper button { width: 30px; padding-left: 0; padding-right: 0; font-size: 16px; line-height: 1; touch-action: manipulation; user-select: none; }
+.stepper input { width: 64px; text-align: center; margin: 0; }
+.stepper .unit { color: var(--muted); margin-right: 4px; }
 .health-issues { white-space: normal; }
 .health-issues ul { margin: 6px 0 0; padding-left: 20px; color: var(--text); }
 .health-issues li { margin: 2px 0; overflow-wrap: anywhere; }

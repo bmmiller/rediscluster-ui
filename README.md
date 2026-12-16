@@ -25,8 +25,9 @@ A self-hosted web UI to monitor and operate **multiple Redis Clusters** from one
 - **Stuck slots, found and cleared.** A slot left *importing* or *migrating* by an interrupted slot migration shows only in the marked node's own `CLUSTER NODES` line, and it makes nodes disagree. Every node is asked for its own view, so these show on the cluster page. **Review and clear…** shows each slot's owner, where its keys are and the exact commands. It then runs `CLUSTER SETSLOT <slot> STABLE` on the marked nodes. *Stray keys* (a slot's keys on a node that doesn't own it, typically from an old snapshot loaded at restart, which is also what makes Redis mark the slot importing again on every restart) are resolved first, key by key: a copy identical to the owner's is deleted, a key the owner lacks is moved to it with its TTL, and where copies differ you pick which to keep (the owner's by default). Operators and admins only; every key is listed in the audit log.
 - **Failover from the UI.** On a replica, **Promote to master** runs `CLUSTER FAILOVER` in graceful (default), `FORCE` or `TAKEOVER` mode. The UI warns when the master is down or the replica is lagging, waits for the promotion to complete, and records it in the audit log.
 - **User management.** Roles are `viewer` (read-only), `operator` (add or edit clusters, failover, CLI console) and `admin` (also manages users, settings and sees the audit log). Admins can create, rename, disable and delete users, change their email address, and reset passwords either by emailing a single-use reset link or by setting a temporary password (optionally forcing a change at the next login).
-- **Email invitations.** Add a user by email: they get a single-use link (72 hours by default) to choose their own password, and no password ever passes through the admin. Configure the SMTP server (STARTTLS, TLS or plain, with optional sign-in) on **Administration › Email delivery**, with a test-email button. The SMTP password is stored encrypted.
-- **HTTPS built in.** Give the web UI its own certificate on **Administration › Certificates**: paste or upload PEM (with chain and optionally encrypted key), upload a PKCS#12 file, or generate a self-signed one. Certificates are checked (key match, expiry, chain order, server-auth usage) and applied **live without a restart**. Optionally redirect HTTP to HTTPS.
+- **Email invitations.** Add a user by email: they get a single-use link (72 hours by default) to choose their own password, and no password ever passes through the admin. Configure the SMTP server (STARTTLS, TLS or plain, with optional sign-in) on **Administration › Configuration › Email delivery**, with a test-email button. The SMTP password is stored encrypted.
+- **Polling per cluster.** On **Administration › Configuration › Settings**, set how often each cluster is polled, from every second to every 5 minutes (default 2 s), with − / + buttons. Changes apply at once and are audited.
+- **HTTPS built in.** Give the web UI its own certificate on **Administration › Configuration › Certificates**: paste or upload PEM (with chain and optionally encrypted key), upload a PKCS#12 file, or generate a self-signed one. Certificates are checked (key match, expiry, chain order, server-auth usage) and applied **live without a restart**. Optionally redirect HTTP to HTTPS.
 - **Works on any screen.** The layout adapts to the space available: portrait monitors, split screens, tablets and phones. On small screens the menu slides in, and wide tables turn into one card per row.
 - **My settings.** The ⚙ next to your name opens your own settings: email address, theme and password.
 - **Strong password security.**
@@ -153,17 +154,17 @@ All settings are environment variables. See [.env.example](.env.example).
 | `EXPLORER_ROLE` | `viewer` | Minimum role to browse keys, or `off`. Deleting keys always needs `operator`. |
 | `CONFIG_EDIT_ROLE` | `admin` | Minimum role to change Redis configuration, or `off` (viewing is always allowed). |
 | `SESSION_HOURS` | `12` | Session lifetime. |
-| `POLL_INTERVAL` | `2` | Seconds between polls of each cluster. |
-| `HISTORY_POINTS` | `300` | In-memory chart history per node (300 × 2s = 10 min). |
+| `POLL_INTERVAL` | `2` | Default seconds between polls of each cluster. Admins can set each cluster to anything from 1 to 300 s on **Administration › Configuration › Settings**. |
+| `HISTORY_POINTS` | `300` | In-memory chart history per node, in polls (300 × 2 s = 10 min). |
 | `REDIS_TIMEOUT` | `3` | Connect and read timeout, in seconds, for each Redis call. |
 | `MIN_PASSWORD_LENGTH` | `12` | Password policy minimum length. |
 
 ### Production notes
 
-- Serve the UI over HTTPS: install a certificate on **Administration › Certificates** (port 8443, mapped by `WEBUI_HTTPS_PORT`), or put it behind a TLS-terminating reverse proxy (nginx, Traefik, Caddy). Behind a proxy, allow long-lived responses on `/api/stream` (SSE): disable proxy buffering, or keep it off as the app requests via `X-Accel-Buffering: no`.
+- Serve the UI over HTTPS: install a certificate on **Administration › Configuration › Certificates** (port 8443, mapped by `WEBUI_HTTPS_PORT`), or put it behind a TLS-terminating reverse proxy (nginx, Traefik, Caddy). Behind a proxy, allow long-lived responses on `/api/stream` (SSE): disable proxy buffering, or keep it off as the app requests via `X-Accel-Buffering: no`.
 - Run a **single instance with one worker**. Live monitoring state and chart history are kept in memory; all persistent data is in the database.
 - The Redis user the UI connects with needs at least `INFO`, `CLUSTER` (`NODES`, `INFO`, `FAILOVER`), `SLOWLOG`, `CLIENT LIST`, `LATENCY` and `CONFIG GET`. The explorer also needs `SCAN`, `TYPE` and read commands; configuration editing needs `CONFIG SET`/`REWRITE`; the console needs whatever commands you run. Restrict with ACLs or the `*_ROLE` settings as needed.
-- Set **Administration › Email delivery › Web UI address used in links** to the address people use, so invitation links point to the right place behind a proxy.
+- Set **Administration › Configuration › Email delivery › Web UI address used in links** to the address people use, so invitation links point to the right place behind a proxy.
 - `TAKEOVER` failover skips cluster consensus. Use it only when a majority of masters is unreachable.
 
 ## Failover behaviour

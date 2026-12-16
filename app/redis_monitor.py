@@ -37,6 +37,7 @@ class ConnConfig:
     tls_client_key: str | None = None
     address_map: dict = field(default_factory=dict)  # "host:port" -> (host, port)
     known_nodes: list = field(default_factory=list)  # [(host, port)] fallback seeds
+    poll_interval: float | None = None  # seconds between polls; None means POLL_INTERVAL
     _tmpfiles: list = field(default_factory=list, repr=False)
 
     def map_addr(self, host: str, port: int) -> tuple[str, int]:
@@ -849,6 +850,8 @@ class MonitorManager:
         self._task: asyncio.Task | None = None
         self.on_topology = None  # callback(cluster_id, nodes) to persist discovered nodes
         self._known: dict[int, set] = {}
+        self._last_poll: dict[int, float] = {}  # cluster id -> when its last poll started
+        self._polling: set[int] = set()
 
     def set(self, cfg: ConnConfig):
         old = self.monitors.get(cfg.cluster_id)
@@ -857,10 +860,22 @@ class MonitorManager:
             mon.history, mon.cluster_history, mon.events = old.history, old.cluster_history, old.events
             asyncio.get_event_loop().create_task(old.close())
         self.monitors[cfg.cluster_id] = mon
+        self._last_poll[cfg.cluster_id] = time.time()
         asyncio.get_event_loop().create_task(self._refresh_one(mon))
+
+    @staticmethod
+    def interval(mon: ClusterMonitor) -> float:
+        return mon.cfg.poll_interval or settings.POLL_INTERVAL
+
+    def set_poll_interval(self, cluster_id: int, seconds: float | None):
+        """Applies from the next poll: a shorter interval that is already due polls now."""
+        mon = self.monitors.get(cluster_id)
+        if mon:
+            mon.cfg.poll_interval = seconds
 
     async def remove(self, cluster_id: int):
         mon = self.monitors.pop(cluster_id, None)
+        self._last_poll.pop(cluster_id, None)
         if mon:
             await mon.close()
 
@@ -883,13 +898,30 @@ class MonitorManager:
                 except Exception as e:  # noqa: BLE001
                     log.warning("persisting topology failed: %s", e)
 
+    def due(self, now: float) -> list[ClusterMonitor]:
+        """Clusters whose own poll interval has passed since their last poll started."""
+        return [m for cid, m in self.monitors.items()
+                if cid not in self._polling and now - self._last_poll.get(cid, 0) >= self.interval(m)]
+
+    async def _poll(self, mon: ClusterMonitor):
+        cid = mon.cfg.cluster_id
+        self._polling.add(cid)
+        try:
+            await self._refresh_one(mon)
+        finally:
+            self._polling.discard(cid)
+
     async def run(self):
+        # Each cluster is polled on its own interval; a slow cluster doesn't hold up the others.
+        tasks = set()
         while True:
-            start = time.time()
-            mons = list(self.monitors.values())
-            if mons:
-                await asyncio.gather(*(self._refresh_one(m) for m in mons))
-            await asyncio.sleep(max(0.2, settings.POLL_INTERVAL - (time.time() - start)))
+            now = time.time()
+            for mon in self.due(now):
+                self._last_poll[mon.cfg.cluster_id] = now
+                t = asyncio.get_event_loop().create_task(self._poll(mon))
+                tasks.add(t)
+                t.add_done_callback(tasks.discard)
+            await asyncio.sleep(0.2)
 
     def start(self):
         self._task = asyncio.get_event_loop().create_task(self.run())

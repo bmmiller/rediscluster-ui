@@ -405,3 +405,27 @@ def test_too_many_stray_keys_are_left_to_redis_cli(mon, fake, monkeypatch):
     [p] = run(mon.plan_open_slots())
     assert not p["safe"] and "too many" in p["reason"]
 
+
+# ---------------------------------------------------------------- polling schedule
+def test_each_cluster_is_polled_on_its_own_interval(monkeypatch):
+    from app.config import settings
+    from app.redis_monitor import MonitorManager
+    monkeypatch.setattr(settings, "POLL_INTERVAL", 2.0)
+    m = MonitorManager()
+    cfg = lambda i, s=None: ConnConfig(cluster_id=i, name=f"c{i}", seed_host="h", seed_port=1,  # noqa: E731
+                                       password="p", poll_interval=s)
+    m.monitors = {1: ClusterMonitor(cfg(1)), 2: ClusterMonitor(cfg(2, 30)), 3: ClusterMonitor(cfg(3, 1))}
+    m._last_poll = {1: 100.0, 2: 100.0, 3: 100.0}
+    due = lambda now: sorted(x.cfg.cluster_id for x in m.due(now))  # noqa: E731
+    assert due(100.5) == []
+    assert due(101.0) == [3]            # every 1 s
+    assert due(102.0) == [1, 3]         # default: every 2 s
+    assert due(129.9) == [1, 3]
+    assert due(130.0) == [1, 2, 3]      # every 30 s
+    m._polling.add(3)                   # a poll still running is not started again
+    assert due(130.0) == [1, 2]
+    m.set_poll_interval(2, 5)           # a change applies at once
+    assert due(105.0) == [1, 2]
+    m.set_poll_interval(2, None)        # back to the default
+    assert m.interval(m.monitors[2]) == 2.0
+

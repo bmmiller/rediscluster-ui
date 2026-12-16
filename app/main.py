@@ -39,6 +39,7 @@ def cluster_to_cfg(c: Cluster) -> ConnConfig:
         tls_client_cert=c.tls_client_cert, tls_client_key=sec.decrypt(c.tls_client_key_enc),
         address_map=parse_address_map(c.address_map),
         known_nodes=[(n.host, n.port) for n in c.nodes],
+        poll_interval=c.poll_interval,
     )
 
 
@@ -525,6 +526,7 @@ def cluster_out(c: Cluster) -> dict:
             "tls_enabled": c.tls_enabled, "tls_verify": c.tls_verify, "has_ca_cert": bool(c.tls_ca_cert),
             "has_client_cert": bool(c.tls_client_cert), "address_map": c.address_map or "",
             "environment": c.environment,
+            "poll_interval": c.poll_interval or settings.POLL_INTERVAL,
             "known_nodes": [f"{n.host}:{n.port}" for n in c.nodes],
             "created_at": c.created_at.isoformat() if c.created_at else None, "created_by": c.created_by}
 
@@ -546,12 +548,15 @@ def _cfg_from_body(body: ClusterIn, existing: Cluster | None = None) -> ConnConf
     )
 
 
+# Production, then test, then development, then unset; by name (ignoring case) within each
+CLUSTER_ORDER = (case({"production": 0, "test": 1, "development": 2}, value=Cluster.environment, else_=3),
+                 func.lower(Cluster.name), Cluster.name)
+
+
 @app.get("/api/clusters")
 def list_clusters(_: User = Depends(sec.current_user), db: Session = Depends(get_db)):
     out = []
-    # Production, then test, then development, then unset; by name (ignoring case) within each
-    env_order = case({"production": 0, "test": 1, "development": 2}, value=Cluster.environment, else_=3)
-    for c in db.scalars(select(Cluster).order_by(env_order, func.lower(Cluster.name), Cluster.name)):
+    for c in db.scalars(select(Cluster).order_by(*CLUSTER_ORDER)):
         mon = manager.get(c.id)
         out.append({**cluster_out(c), "summary": mon.summary() if mon else None})
     return out
@@ -795,6 +800,44 @@ async def explore_delete_key(cluster_id: int, key_ref: str, request: Request,
     return {"deleted": deleted}
 
 
+# ------------------------------------------------------------------ admin: settings
+POLL_MIN, POLL_MAX = 1, 300
+
+
+class PollIntervalIn(BaseModel):
+    seconds: int = Field(ge=POLL_MIN, le=POLL_MAX)
+
+
+def _poll_default() -> int:
+    return max(POLL_MIN, min(POLL_MAX, round(settings.POLL_INTERVAL)))
+
+
+@app.get("/api/admin/settings")
+def settings_get(_: User = Depends(sec.require_role("admin")), db: Session = Depends(get_db)):
+    return {"poll": {"default": _poll_default(), "min": POLL_MIN, "max": POLL_MAX,
+                     "clusters": [{"id": c.id, "name": c.name, "environment": c.environment,
+                                   "seconds": c.poll_interval or _poll_default(),
+                                   "custom": c.poll_interval is not None}
+                                  for c in db.scalars(select(Cluster).order_by(*CLUSTER_ORDER))]}}
+
+
+@app.put("/api/admin/settings/poll/{cluster_id}")
+def poll_interval_put(cluster_id: int, body: PollIntervalIn, request: Request,
+                      user: User = Depends(sec.require_role("admin")), db: Session = Depends(get_db)):
+    c = db.get(Cluster, cluster_id)
+    if not c:
+        raise HTTPException(404, "Cluster not found")
+    before = c.poll_interval or _poll_default()
+    # The default is stored as "no value", so the cluster follows POLL_INTERVAL if that changes.
+    c.poll_interval = None if body.seconds == _poll_default() else body.seconds
+    db.commit()
+    manager.set_poll_interval(c.id, c.poll_interval)
+    if before != body.seconds:
+        audit(db, user.username, "poll_interval_changed", f"{c.name}: every {before} s -> every {body.seconds} s",
+              client_ip(request))
+    return {"id": c.id, "seconds": body.seconds, "custom": c.poll_interval is not None}
+
+
 # ------------------------------------------------------------------ email delivery (SMTP)
 class EmailSettingsIn(BaseModel):
     enabled: bool = False
@@ -1024,6 +1067,11 @@ async def stream(request: Request, cluster: int | None = None, db: Session = Dep
     user_id, version = user.id, user.token_version
     db.close()
 
+    def ping(checks):
+        # Clusters can be polled as rarely as every 300 s, so the page learns the stream is
+        # alive from these, not from new data.
+        return "event: ping\ndata: {}\n\n" if checks % 4 == 0 else ": keepalive\n\n"
+
     async def gen():
         last = None
         checks = 0
@@ -1046,7 +1094,7 @@ async def stream(request: Request, cluster: int | None = None, db: Session = Dep
                     payload = {"summary": mon.summary(), "state": mon.state}
                     yield f"data: {json.dumps(payload, default=str)}\n\n"
                 else:
-                    yield ": keepalive\n\n"
+                    yield ping(checks)
             else:
                 stamp = tuple(m.state.get("updated") for m in manager.monitors.values())
                 if stamp != last:
@@ -1054,7 +1102,7 @@ async def stream(request: Request, cluster: int | None = None, db: Session = Dep
                     payload = {"clusters": [m.summary() for m in manager.monitors.values()]}
                     yield f"data: {json.dumps(payload, default=str)}\n\n"
                 else:
-                    yield ": keepalive\n\n"
+                    yield ping(checks)
             await asyncio.sleep(0.5)
 
     return StreamingResponse(gen(), media_type="text/event-stream",

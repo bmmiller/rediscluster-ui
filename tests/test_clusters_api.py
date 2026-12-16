@@ -263,3 +263,41 @@ def test_clusters_listed_production_test_development_then_by_name(admin, fake, n
         assert add_cluster(admin, name=name, environment=env).status_code == 201
     assert [c["name"] for c in admin.get("/api/clusters").json()] == \
         ["A-prod", "z-prod", "b-test", "c-test", "b-dev", "a-none"]
+
+
+def test_poll_interval_per_cluster_is_admin_only_bounded_and_audited(client, admin, fake, no_background):
+    a = add_cluster(admin, name="b-dev", environment="development").json()["id"]
+    b = add_cluster(admin, name="a-prod", environment="production").json()["id"]
+    poll = admin.get("/api/admin/settings").json()["poll"]
+    assert (poll["default"], poll["min"], poll["max"]) == (1, 1, 300)  # tests run with POLL_INTERVAL=0.2
+    assert [c["name"] for c in poll["clusters"]] == ["a-prod", "b-dev"]
+    assert all(c["seconds"] == poll["default"] and not c["custom"] for c in poll["clusters"])
+
+    for bad in (0, 301, -5):
+        assert admin.put(f"/api/admin/settings/poll/{a}", json={"seconds": bad}).status_code == 422
+    assert admin.put("/api/admin/settings/poll/9999", json={"seconds": 5}).status_code == 404
+
+    r = admin.put(f"/api/admin/settings/poll/{a}", json={"seconds": 300})
+    assert r.status_code == 200 and r.json() == {"id": a, "seconds": 300, "custom": True}
+    assert manager.get(a).cfg.poll_interval == 300
+    assert manager.get(b).cfg.poll_interval is None
+    s = SessionLocal()
+    try:
+        assert s.get(Cluster, a).poll_interval == 300
+    finally:
+        s.close()
+    clusters = {c["id"]: c for c in admin.get("/api/clusters").json()}
+    assert clusters[a]["poll_interval"] == 300
+    audit = admin.get("/api/audit").json()
+    rows = audit["items"] if isinstance(audit, dict) else audit
+    assert any(e["action"] == "poll_interval_changed" and "b-dev: every 1 s -> every 300 s" in e["detail"] for e in rows)
+
+    # setting the default again stores "no value", so the cluster follows POLL_INTERVAL
+    r = admin.put(f"/api/admin/settings/poll/{a}", json={"seconds": poll["default"]})
+    assert r.json()["custom"] is False and manager.get(a).cfg.poll_interval is None
+
+    make_user(admin, "op", role="operator")
+    login(client, "op", "Str0ng-Password!")
+    assert client.get("/api/admin/settings").status_code == 403
+    assert client.put(f"/api/admin/settings/poll/{a}", json={"seconds": 5}).status_code == 403
+

@@ -178,6 +178,7 @@ async function route() {
   if (path === "/audit" && can("admin")) return renderAudit();
   if (path === "/certificates" && can("admin")) return renderCertificates();
   if (path === "/email" && can("admin")) return renderEmail();
+  if (path === "/settings" && can("admin")) return renderSettings();
   if (path === "/account") return renderAccount();
   go("/");
 }
@@ -205,10 +206,12 @@ function shell(content, active) {
         <div class="navsec">Clusters</div>
         <div id="nav-clusters">${cl || '<div class="muted small" style="padding:4px 10px">None yet</div>'}</div>
         ${can("admin") ? `<div class="navsec">Administration</div>
+          <div class="navgroup">⚙️ Configuration</div>
+          <a href="#/settings" class="sub ${active === "settings" ? "active" : ""}">🎛️ Settings</a>
+          <a href="#/certificates" class="sub ${active === "certs" ? "active" : ""}">🔐 Certificates</a>
+          <a href="#/email" class="sub ${active === "email" ? "active" : ""}">✉️ Email delivery</a>
           <a href="#/users" class="${active === "users" ? "active" : ""}">👥 Users</a>
-          <a href="#/audit" class="${active === "audit" ? "active" : ""}">📜 Audit log</a>
-          <a href="#/certificates" class="${active === "certs" ? "active" : ""}">🔐 Certificates</a>
-          <a href="#/email" class="${active === "email" ? "active" : ""}">✉️ Email delivery</a>` : ""}
+          <a href="#/audit" class="${active === "audit" ? "active" : ""}">📜 Audit log</a>` : ""}
       </nav>
       <div class="footer">
         ${themeSeg(me.theme || "system")}
@@ -431,6 +434,11 @@ function openStream(url, onData) {
     const live = $("#live"); if (live) live.className = "live";
     onData(JSON.parse(e.data));
   };
+  // Clusters may be polled only every few minutes: pings say the stream is still alive.
+  es.addEventListener("ping", () => {
+    S.lastUpdate = Date.now();
+    const live = $("#live"); if (live) live.className = "live";
+  });
   es.addEventListener("logout", () => { S.me = null; go("/login"); });
   es.addEventListener("gone", () => { toast("Cluster was removed"); go("/"); });
   es.onerror = () => { const live = $("#live"); if (live) live.className = "live stale"; };
@@ -1616,6 +1624,64 @@ function drawCertInstall(st) {
 }
 
 // ---------------------------------------------------------------- email delivery (SMTP)
+// ---------------------------------------------------------------- settings
+async function renderSettings() {
+  await loadClusters();
+  shell(`<div class="page-head"><div class="grow"><h1>Settings</h1>
+      <div class="sub">Settings that apply to the whole Redis Cluster Manager.</div></div></div>
+    <div class="card settings-card" id="poll"><div class="muted">Loading…</div></div>`, "settings");
+  const { poll } = await api("GET", "/api/admin/settings");
+  const el = $("#poll");
+  el.innerHTML = `<h2>Polling</h2>
+    <p class="muted small">How often each cluster's nodes are asked for their health and statistics.
+      Every ${poll.min}–${poll.max} seconds; the default is ${poll.default} s. Polling less often puts less load on the
+      nodes, but problems show up later and the charts have fewer points.</p>
+    ${poll.clusters.length ? `<table class="poll-table"><tbody>${poll.clusters.map((c) => `<tr data-id="${c.id}">
+        <td class="name"><span class="dot ${esc((S.clusters.find((x) => x.id === c.id)?.summary || {}).health || "pending")}"></span>
+          <a href="#/cluster/${c.id}">${esc(c.name)}</a> ${envBadge(c)}</td>
+        <td><div class="stepper">
+          <button type="button" class="sm" data-d="-1" aria-label="Poll ${esc(c.name)} more often">−</button>
+          <input type="number" min="${poll.min}" max="${poll.max}" step="1" value="${c.seconds}" aria-label="Seconds between polls of ${esc(c.name)}">
+          <span class="unit">s</span>
+          <button type="button" class="sm" data-d="1" aria-label="Poll ${esc(c.name)} less often">+</button></div></td>
+        <td class="state small muted">${c.custom ? "" : "default"}</td></tr>`).join("")}</tbody></table>`
+      : `<div class="muted">No clusters yet.</div>`}`;
+  const clamp = (v) => Math.min(poll.max, Math.max(poll.min, Math.round(v) || poll.min));
+  for (const row of el.querySelectorAll("tr[data-id]")) {
+    const id = +row.dataset.id, input = $("input", row), state = $(".state", row);
+    const name = poll.clusters.find((c) => c.id === id).name;
+    let saved = +input.value, timer = null, hold = null;
+    const save = async () => {
+      const seconds = clamp(input.value);
+      input.value = seconds;
+      if (seconds === saved) return;
+      try {
+        const r = await api("PUT", `/api/admin/settings/poll/${id}`, { seconds });
+        saved = r.seconds;
+        state.textContent = r.custom ? "saved" : "default";
+        toast(`${name}: polled every ${r.seconds} s`);
+      } catch (e) { toast(e.message, "error"); input.value = saved; }
+    };
+    const later = () => { clearTimeout(timer); timer = setTimeout(save, 600); };
+    const step = (d) => { input.value = clamp(+input.value + d); state.textContent = ""; later(); };
+    for (const b of row.querySelectorAll("button[data-d]")) {
+      const d = +b.dataset.d;
+      // Click steps once; holding the button down keeps stepping, faster after a moment.
+      b.addEventListener("click", (e) => { if (e.detail === 0) step(d); });  // keyboard
+      b.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        step(d);
+        let n = 0;
+        const again = () => { step(d * (n++ > 15 ? 5 : 1)); hold = setTimeout(again, n > 15 ? 60 : 110); };
+        hold = setTimeout(again, 450);
+      });
+      for (const ev of ["pointerup", "pointerleave", "pointercancel"]) b.addEventListener(ev, () => clearTimeout(hold));
+    }
+    input.addEventListener("change", save);
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter") save(); });
+  }
+}
+
 async function renderEmail() {
   await loadClusters();
   shell(`<div class="page-head"><div class="grow"><h1>Email delivery</h1>
