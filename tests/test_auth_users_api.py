@@ -308,3 +308,25 @@ def test_admin_password_reset_from_env(admin, monkeypatch):
     c2.headers.update(CSRF)
     login(c2, "admin", "Recovered-Passw0rd!")
     assert "admin_password_reset" in [a["action"] for a in admin.get("/api/audit").json()]
+
+
+def test_only_admins_can_change_roles(admin):
+    """Operators and viewers can't change anyone's role, their own included, by any route."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from .conftest import CSRF
+    make_user(admin, "op", role="operator")
+    make_user(admin, "vw", role="viewer")
+    ids = {u["username"]: u["id"] for u in admin.get("/api/users").json()}
+    for name in ("op", "vw"):
+        c = TestClient(app)
+        c.headers.update(CSRF)
+        login(c, name, "Str0ng-Password!")
+        for target in ("op", "vw", "admin"):
+            assert c.patch(f"/api/users/{ids[target]}", json={"role": "admin"}).status_code == 403
+        assert c.post("/api/users", json={"username": "x", "password": "Str0ng-Password!", "role": "admin"}).status_code == 403
+        c.patch("/api/me", json={"role": "admin"})  # not a field of /api/me: ignored
+        assert c.get("/api/me").json()["role"] == name.replace("op", "operator").replace("vw", "viewer")
+    roles = {u["username"]: u["role"] for u in admin.get("/api/users").json()}
+    assert roles == {"admin": "admin", "op": "operator", "vw": "viewer"}
+    assert admin.patch(f"/api/users/{ids['op']}", json={"role": "viewer"}).status_code == 200

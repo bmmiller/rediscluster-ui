@@ -681,6 +681,29 @@ async def failover(cluster_id: int, node_id: str, body: FailoverIn, request: Req
     return result
 
 
+class OpenSlotsFixIn(BaseModel):
+    slots: list[int] | None = None  # default: every stuck slot that is safe to clear
+
+
+@app.get("/api/clusters/{cluster_id}/open-slots")
+async def open_slots_plan(cluster_id: int, _: User = Depends(sec.require_role("operator"))):
+    """Stuck (importing/migrating) slots, where their keys are, and what clearing them would do."""
+    return {"slots": await _monitor(cluster_id).plan_open_slots()}
+
+
+@app.post("/api/clusters/{cluster_id}/open-slots/fix")
+async def open_slots_fix(cluster_id: int, body: OpenSlotsFixIn, request: Request,
+                         user: User = Depends(sec.require_role("operator")), db: Session = Depends(get_db)):
+    mon = _monitor(cluster_id)
+    result = await mon.fix_open_slots(body.slots)
+    done = [str(r["slot"]) for r in result["results"] if r["ok"]]
+    skipped = [f"{r['slot']} ({r['message']})" for r in result["results"] if not r["ok"]]
+    audit(db, user.username, "open_slots_cleared",
+          f"{mon.cfg.name}: cleared {', '.join(done) or 'none'}" + (f"; not cleared: {'; '.join(skipped)}" if skipped else ""),
+          client_ip(request))
+    return result
+
+
 # ------------------------------------------------------------------ CLI console and data explorer
 def _feature_role(setting: str, name: str):
     """Dependency: the user must hold the role named by a CONSOLE_ROLE / EXPLORER_ROLE setting."""

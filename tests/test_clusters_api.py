@@ -219,3 +219,23 @@ def test_cluster_environment_set_changed_and_validated(admin, fake, no_backgroun
     assert admin.put(f"/api/clusters/{cid}", json={**body, "environment": "test"}).json()["environment"] == "test"
     assert admin.put(f"/api/clusters/{cid}", json={**body, "environment": None}).json()["environment"] is None
     assert admin.put(f"/api/clusters/{cid}", json={**body, "environment": "staging"}).status_code == 422
+
+
+def test_open_slots_api_needs_operator_and_is_audited(admin, fake, no_background):
+    from fastapi.testclient import TestClient
+    from .conftest import CSRF
+    cid = add_cluster(admin).json()["id"]
+    m0, m1 = fake.nodes[0], fake.nodes[1]
+    m0["open_slots"] = [f"[6261-<-{m1['id']}]"]
+    plan = admin.get(f"/api/clusters/{cid}/open-slots").json()["slots"]
+    assert plan[0]["slot"] == 6261 and plan[0]["safe"]
+    r = admin.post(f"/api/clusters/{cid}/open-slots/fix", json={})
+    assert r.status_code == 200 and r.json()["results"][0]["ok"] and r.json()["remaining"] == 0
+    assert any(a["action"] == "open_slots_cleared" and "cleared 6261" in a["detail"]
+               for a in admin.get("/api/audit").json())
+    make_user(admin, "viewer1", role="viewer")
+    v = TestClient(main.app)
+    v.headers.update(CSRF)
+    login(v, "viewer1", "Str0ng-Password!")
+    assert v.get(f"/api/clusters/{cid}/open-slots").status_code == 403
+    assert v.post(f"/api/clusters/{cid}/open-slots/fix", json={}).status_code == 403

@@ -315,3 +315,28 @@ def test_topology_keeps_asking_the_same_node(mon, fake):
     fake.nodes[0]["down"] = True
     vias = [run(mon.refresh())["via"] for _ in range(4)]
     assert len(set(vias)) == 1 and vias[0] != "10.0.0.11:6379"
+
+
+def test_open_slots_plan_and_fix(mon, fake):
+    m0, m1, m2 = fake.nodes[:3]
+    m0["open_slots"] = [f"[6261-<-{m1['id']}]", f"[12719-<-{m2['id']}]"]
+    m1["open_slots"] = [f"[12719-<-{m2['id']}]"]
+    m1["slot_keys"] = {6261: 4}          # 6261's keys are on its owner (m1): safe
+    m0["slot_keys"] = {12719: 2}         # 12719 has keys on m0, which doesn't own it: not safe
+    plan = {p["slot"]: p for p in run(mon.plan_open_slots())}
+    assert plan[6261]["owner"] == "10.0.0.12:6379" and plan[6261]["safe"]
+    assert plan[6261]["commands"] == ["10.0.0.11:6379: CLUSTER SETSLOT 6261 STABLE"]
+    assert not plan[12719]["safe"] and "10.0.0.11:6379: 2" in plan[12719]["reason"]
+    assert len(plan[12719]["marks"]) == 2
+    assert mon.state["open_slots"][0]["state"] == "importing"
+
+    res = run(mon.fix_open_slots())
+    by = {r["slot"]: r for r in res["results"]}
+    assert by[6261]["ok"] and not by[12719]["ok"]
+    assert m0["setslot_calls"] == [6261] and "setslot_calls" not in m1  # nothing touched for 12719
+    assert res["remaining"] == 2  # 12719 still open on two nodes
+
+    m0["slot_keys"] = {}  # keys moved away: now safe
+    res = run(mon.fix_open_slots([12719]))
+    assert res["results"][0]["ok"] and res["remaining"] == 0
+    assert run(mon.refresh())["health"] == "ok"

@@ -126,6 +126,12 @@ class FakeClient:
             return self.cluster.nodes_text(n)
         if cmd == ("CLUSTER", "INFO"):
             return self.cluster.cluster_info()
+        if cmd[:2] == ("CLUSTER", "COUNTKEYSINSLOT"):
+            return n.get("slot_keys", {}).get(int(cmd[2]), 0)
+        if cmd[:2] == ("CLUSTER", "SETSLOT") and str(cmd[3]).upper() == "STABLE":
+            n["open_slots"] = [t for t in n.get("open_slots", []) if not t.startswith(f"[{int(cmd[2])}-")]
+            n.setdefault("setslot_calls", []).append(int(cmd[2]))
+            return "OK"
         if cmd[:2] == ("CLUSTER", "FAILOVER"):
             self.cluster.failover(self.addr, cmd[2] if len(cmd) > 2 else "")
             return "OK"

@@ -235,25 +235,37 @@ def summarize_info(info: dict, prev: dict | None, now: float) -> dict:
 OPEN_SLOT_RE = re.compile(r"^\[(\d+)-([<>])-([0-9A-Za-z]+)\]$")
 
 
-def view_issues(nodes: list[dict]) -> list[str]:
-    """Problems only visible by asking every node: open slots and disagreeing views.
-
-    A slot left importing/migrating by an interrupted resharding shows only in the owning
-    node's own CLUSTER NODES line. And nodes that disagree about who owns slots, or who has
-    failed, make the cluster look healthy or not depending on which node is asked."""
+def find_open_slots(nodes: list[dict]) -> list[dict]:
+    """Slots a node marks as importing or migrating, from each node's own CLUSTER NODES line
+    (the only place Redis shows them). Left behind by an interrupted slot migration."""
     by_id = {n["id"]: n for n in nodes}
-    addr = lambda nid: by_id[nid]["addr"] if nid in by_id else nid[:8]  # noqa: E731
     out = []
-    views = {n["id"]: n["_view"] for n in nodes if n.get("_view")}
-    for nid, view in views.items():
-        me = next((v for v in view if v["myself"]), None)
+    for n in nodes:
+        me = next((v for v in n.get("_view") or [] if v["myself"]), None)
         for tok in (me or {}).get("migrating", []):
             m = OPEN_SLOT_RE.match(tok)
             if not m:
                 continue
-            slot, way, other = m.groups()
-            out.append(f"slot {slot} is stuck {'importing from' if way == '<' else 'migrating to'} {addr(other)} "
-                       f"on {addr(nid)} (an interrupted slot migration: run redis-cli --cluster fix)")
+            slot, way, peer = m.groups()
+            out.append({"slot": int(slot), "node_id": n["id"], "addr": n["addr"],
+                        "state": "importing" if way == "<" else "migrating",
+                        "peer_id": peer, "peer_addr": by_id[peer]["addr"] if peer in by_id else peer[:8]})
+    return sorted(out, key=lambda o: (o["slot"], o["addr"]))
+
+
+def view_issues(nodes: list[dict], open_slots: list[dict] | None = None) -> list[str]:
+    """Problems only visible by asking every node: open slots and disagreeing views.
+
+    Nodes that disagree about who owns slots, or who has failed, make the cluster look
+    healthy or not depending on which node is asked."""
+    by_id = {n["id"]: n for n in nodes}
+    addr = lambda nid: by_id[nid]["addr"] if nid in by_id else nid[:8]  # noqa: E731
+    out = []
+    views = {n["id"]: n["_view"] for n in nodes if n.get("_view")}
+    for o in find_open_slots(nodes) if open_slots is None else open_slots:
+        out.append(f"slot {o['slot']} is stuck {'importing from' if o['state'] == 'importing' else 'migrating to'} "
+                   f"{o['peer_addr']} on {o['addr']} (an interrupted slot migration: use Clear stuck slots, "
+                   "or redis-cli --cluster fix)")
 
     def owners(view):
         return {(a, b): v["id"] for v in view if v["role"] == "master" for a, b in v["slots"]}
@@ -462,11 +474,13 @@ class ClusterMonitor:
                     if k not in keep and k != f"{self.cfg.seed_host}:{self.cfg.seed_port}":
                         asyncio.create_task(pool.pop(k).aclose())
 
-            consistency = view_issues(nodes)
+            open_slots = find_open_slots(nodes)
+            consistency = view_issues(nodes, open_slots)
             for n in nodes:
                 n.pop("_view", None)
             self.state = self._build_state(nodes, cinfo, via, now, consistency)
             self.state["via_hp"] = list(self._via_hp)
+            self.state["open_slots"] = open_slots
             self._append_history(nodes, now)
             return self.state
 
@@ -619,6 +633,76 @@ class ClusterMonitor:
                                         "Redis masters refuse to vote for a second failover of the same shard "
                                         "within 2 × cluster-node-timeout, so if this shard just failed over, "
                                         "wait and retry. If the master is down, use FORCE."}
+
+    # -- stuck slots (interrupted slot migrations)
+    def _slot_owner(self, slot: int) -> dict | None:
+        for n in self.state.get("nodes", []):
+            if n["role"] == "master" and any(a <= slot <= b for a, b in n["slots"]):
+                return n
+        return None
+
+    async def plan_open_slots(self) -> list[dict]:
+        """For each stuck slot: its owner, where its keys are, and whether clearing the marks
+        (CLUSTER SETSLOT <slot> STABLE on each marked node) is lossless. It is when every key
+        of the slot is on the owner, so nothing has to move."""
+        await self.refresh()
+        entries = self.state.get("open_slots", [])
+        nodes = {n["id"]: n for n in self.state.get("nodes", [])}
+        plan = []
+        for slot in sorted({e["slot"] for e in entries}):
+            marks = [e for e in entries if e["slot"] == slot]
+            owner = self._slot_owner(slot)
+            ask = {n["id"] for n in nodes.values() if n["role"] == "master"} | {e["node_id"] for e in marks}
+            keys = {}
+            for nid in sorted(ask, key=lambda i: nodes[i]["addr"] if i in nodes else i):
+                n = nodes.get(nid)
+                if not n:
+                    continue
+                try:
+                    keys[n["addr"]] = int(await self.client(n["addr_host"], n["addr_port"]).execute_command(
+                        "CLUSTER", "COUNTKEYSINSLOT", slot))
+                except Exception:  # noqa: BLE001
+                    keys[n["addr"]] = None
+            unknown = [a for a, k in keys.items() if k is None]
+            stray = {a: k for a, k in keys.items() if k and (owner is None or a != owner["addr"])}
+            if owner is None:
+                reason = "No master owns this slot. Use redis-cli --cluster fix."
+            elif unknown:
+                reason = "Could not count the slot's keys on " + ", ".join(unknown) + "."
+            elif stray:
+                reason = ("Keys are on a node that doesn't own the slot (" +
+                          ", ".join(f"{a}: {k}" for a, k in stray.items()) +
+                          "). They have to be moved first: use redis-cli --cluster fix.")
+            else:
+                reason = ""
+            plan.append({"slot": slot, "owner": owner["addr"] if owner else None, "keys": keys,
+                         "marks": marks, "safe": not reason, "reason": reason,
+                         "commands": [f"{e['addr']}: CLUSTER SETSLOT {slot} STABLE" for e in marks]})
+        return plan
+
+    async def fix_open_slots(self, slots: list[int] | None = None) -> dict:
+        """Clear the marks of the stuck slots that plan_open_slots finds safe to clear."""
+        plan = await self.plan_open_slots()
+        nodes = {n["id"]: n for n in self.state.get("nodes", [])}
+        results = []
+        for p in plan:
+            if slots is not None and p["slot"] not in slots:
+                continue
+            if not p["safe"]:
+                results.append({"slot": p["slot"], "ok": False, "message": p["reason"]})
+                continue
+            errors = []
+            for e in p["marks"]:
+                n = nodes.get(e["node_id"])
+                try:
+                    await self.client(n["addr_host"], n["addr_port"]).execute_command(
+                        "CLUSTER", "SETSLOT", p["slot"], "STABLE")
+                except Exception as ex:  # noqa: BLE001
+                    errors.append(f"{e['addr']}: {ex}")
+            results.append({"slot": p["slot"], "ok": not errors,
+                            "message": "; ".join(errors) or f"cleared on {', '.join(e['addr'] for e in p['marks'])}"})
+        await self.refresh()
+        return {"results": results, "remaining": len(self.state.get("open_slots", []))}
 
     async def node_details(self, node_id: str) -> dict:
         n = self.find_node(node_id)

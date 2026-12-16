@@ -529,6 +529,7 @@ async function renderCluster(id) {
       ${can("operator") ? `<button id="edit">Edit</button><button class="danger" id="del">Remove</button>` : ""}
     </div>
     <div id="cerr"></div>
+    <div id="copen"></div>
     <div class="kpis" id="ckpis"></div>
     <div class="grid g4 mt" id="charts">
       ${["ops", "mem", "clients", "net"].map((k) => `<div class="card chart-card"><h3><span>${{ ops: "Ops / sec", mem: "Memory used", clients: "Connected clients", net: "Network I/O" }[k]}</span><span class="cur" id="cur-${k}"></span></h3><div class="chart" id="ch-${k}"></div></div>`).join("")}
@@ -591,6 +592,7 @@ function onClusterData(d, append) {
       if (h.length > 600) h.shift();
     }
   }
+  drawOpenSlots(st);
   if (st.status !== "ok" && !st.nodes.length) return;
   drawKpis(st);
   drawCharts(st);
@@ -756,6 +758,66 @@ function eventsHtml(st) {
 }
 
 // ---------------------------------------------------------------- failover
+// ---------------------------------------------------------------- stuck slots
+// A slot left "importing" or "migrating" by an interrupted slot migration. Redis shows it only
+// in the marked node's own CLUSTER NODES line; it makes nodes disagree and tools flag the cluster.
+function drawOpenSlots(st) {
+  const el = $("#copen");
+  if (!el) return;
+  const open = st.open_slots || [];
+  const html = open.length ? `<div class="warn-box open-slots">
+      <div class="row"><b class="grow">⚠ ${open.length === 1 ? "1 slot mark" : `${open.length} slot marks`} left by an interrupted slot migration</b>
+        ${can("operator") ? `<button class="sm" id="open-fix">Review and clear…</button>` : ""}</div>
+      <ul>${open.map((o) => `<li><span class="mono">${esc(o.addr)}</span>: slot <b>${o.slot}</b> ${o.state === "importing" ? "importing from" : "migrating to"} <span class="mono">${esc(o.peer_addr)}</span></li>`).join("")}</ul>
+    </div>` : "";
+  if (el.dataset.html === html) return;  // redrawn every poll: keep the button stable
+  el.dataset.html = html;
+  el.innerHTML = html;
+  const b = $("#open-fix", el);
+  if (b) b.onclick = openSlotsDialog;
+}
+
+async function openSlotsDialog() {
+  const m = modal({ title: "Clear stuck slots", body: `<div class="muted">Checking where each slot's keys are…</div>`, wide: true,
+                    foot: `<button data-no>Cancel</button>` });
+  $("[data-no]", m.el).onclick = () => m.close();
+  const body = $(".modal-body", m.el);
+  let plan;
+  try { plan = (await api("GET", `/api/clusters/${S.view.id}/open-slots`)).slots; }
+  catch (e) { body.innerHTML = `<div class="error-box">${esc(e.message)}</div>`; return; }
+  if (!plan.length) { body.innerHTML = `<div class="ok-box">No stuck slots any more.</div>`; return; }
+  const safe = plan.filter((p) => p.safe);
+  body.innerHTML = `<p>Each slot below is marked as <i>importing</i> or <i>migrating</i> on some nodes, left over from a slot
+      migration that never finished. Clearing runs <code>CLUSTER SETSLOT &lt;slot&gt; STABLE</code> on each marked node: the
+      marks go, no keys move and the slot stays with its owner. A slot is only cleared when all of its keys are already on
+      its owner, so nothing is lost.</p>
+    <div class="table-wrap"><table class="rtable"><thead><tr><th>Slot</th><th>Owner</th><th>Marks</th><th>Keys in slot</th><th>Action</th></tr></thead><tbody>
+    ${plan.map((p) => `<tr><td><b>${p.slot}</b></td><td class="mono">${esc(p.owner || "none")}</td>
+      <td>${p.marks.map((k) => `<div class="small"><span class="mono">${esc(k.addr)}</span> ${k.state === "importing" ? "importing from" : "migrating to"} <span class="mono">${esc(k.peer_addr)}</span></div>`).join("")}</td>
+      <td class="small">${Object.entries(p.keys).map(([a, k]) => `<div class="nowrap"><span class="mono">${esc(a)}</span> <b>${k === null ? "?" : fmt.num(k)}</b></div>`).join("")}</td>
+      <td>${p.safe ? `<span class="badge ok">clear</span><div class="small mono muted">${p.commands.map(esc).join("<br>")}</div>`
+                   : `<span class="badge warn">skip</span><div class="small">${esc(p.reason)}</div>`}</td></tr>`).join("")}
+    </tbody></table></div>
+    ${safe.length < plan.length ? `<div class="warn-box">${plan.length - safe.length} slot(s) can't be cleared safely here; their keys have to be moved first. Run <code>redis-cli --cluster fix &lt;any node&gt;</code> for those.</div>` : ""}
+    <div id="ores"></div>`;
+  $(".modal-foot", m.el).innerHTML = `<button data-no>Cancel</button>
+    <button class="primary" data-go ${safe.length ? "" : "disabled"}>Clear ${safe.length} slot${safe.length === 1 ? "" : "s"}</button>`;
+  $("[data-no]", m.el).onclick = () => m.close();
+  $("[data-go]", m.el).onclick = async (e) => {
+    e.target.disabled = true;
+    try {
+      const r = await api("POST", `/api/clusters/${S.view.id}/open-slots/fix`, { slots: safe.map((p) => p.slot) });
+      const failed = r.results.filter((x) => !x.ok);
+      if (!failed.length) {
+        m.close();
+        toast(`Cleared ${r.results.length} stuck slot${r.results.length === 1 ? "" : "s"}` + (r.remaining ? `; ${r.remaining} mark(s) remain` : ""), "ok", 7000);
+      } else {
+        $("#ores", m.el).innerHTML = `<div class="error-box">${failed.map((x) => `Slot ${x.slot}: ${esc(x.message)}`).join("<br>")}</div>`;
+      }
+    } catch (err) { $("#ores", m.el).innerHTML = `<div class="error-box">${esc(err.message)}</div>`; e.target.disabled = false; }
+  };
+}
+
 function failoverDialog(nodeId) {
   const st = S.cluster, n = st.nodes.find((x) => x.id === nodeId);
   if (!n) return;
