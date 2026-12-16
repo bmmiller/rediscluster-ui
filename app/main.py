@@ -15,7 +15,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from . import __version__
@@ -549,7 +549,9 @@ def _cfg_from_body(body: ClusterIn, existing: Cluster | None = None) -> ConnConf
 @app.get("/api/clusters")
 def list_clusters(_: User = Depends(sec.current_user), db: Session = Depends(get_db)):
     out = []
-    for c in db.scalars(select(Cluster).order_by(Cluster.name)):
+    # Production, then test, then development, then unset; by name (ignoring case) within each
+    env_order = case({"production": 0, "test": 1, "development": 2}, value=Cluster.environment, else_=3)
+    for c in db.scalars(select(Cluster).order_by(env_order, func.lower(Cluster.name), Cluster.name)):
         mon = manager.get(c.id)
         out.append({**cluster_out(c), "summary": mon.summary() if mon else None})
     return out

@@ -239,3 +239,11 @@ def test_open_slots_api_needs_operator_and_is_audited(admin, fake, no_background
     login(v, "viewer1", "Str0ng-Password!")
     assert v.get(f"/api/clusters/{cid}/open-slots").status_code == 403
     assert v.post(f"/api/clusters/{cid}/open-slots/fix", json={}).status_code == 403
+
+
+def test_clusters_listed_production_test_development_then_by_name(admin, fake, no_background):
+    for name, env in [("b-dev", "development"), ("a-none", None), ("z-prod", "production"),
+                      ("c-test", "test"), ("A-prod", "production"), ("b-test", "test")]:
+        assert add_cluster(admin, name=name, environment=env).status_code == 201
+    assert [c["name"] for c in admin.get("/api/clusters").json()] == \
+        ["A-prod", "z-prod", "b-test", "c-test", "b-dev", "a-none"]
