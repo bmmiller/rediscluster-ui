@@ -4,6 +4,14 @@ All notable changes to this project are listed here. This file is generated
 from the git history by `scripts/changelog.py`; do not edit it by hand.
 Versions follow calendar versioning: `vYYYY.MM.N`.
 
+## v2026.12.8 — 2026-12-16
+
+### Other
+
+- Settings page with a poll interval per cluster; regroup Administration ([`d01a7ba`](https://github.com/bmmiller/rediscluster-ui/commit/d01a7bad6f8033cf1fab4e09ca03dffc55b5de67983dc765873d7b091bf39cdb))
+
+**Full diff:** [v2026.12.7...v2026.12.8](https://github.com/bmmiller/rediscluster-ui/compare/v2026.12.7...v2026.12.8)
+
 ## v2026.12.7 — 2026-12-16
 
 ### Maintenance
