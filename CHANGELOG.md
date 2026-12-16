@@ -4,6 +4,14 @@ All notable changes to this project are listed here. This file is generated
 from the git history by `scripts/changelog.py`; do not edit it by hand.
 Versions follow calendar versioning: `vYYYY.MM.N`.
 
+## v2026.12.10 — 2026-12-16
+
+### Other
+
+- Cluster page: Dashboard tab; shards fill the width ([`fddf881`](https://github.com/bmmiller/rediscluster-ui/commit/fddf881f8454bb8c4337ccd9c983a2cba7db1311b5771e6c8a767670155c994a))
+
+**Full diff:** [v2026.12.9...v2026.12.10](https://github.com/bmmiller/rediscluster-ui/compare/v2026.12.9...v2026.12.10)
+
 ## v2026.12.9 — 2026-12-16
 
 ### Other
