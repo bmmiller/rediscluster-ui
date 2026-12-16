@@ -529,6 +529,7 @@ async function renderCluster(id) {
       ${can("operator") ? `<button id="edit">Edit</button><button class="danger" id="del">Remove</button>` : ""}
     </div>
     <div id="cerr"></div>
+    <div id="cissues"></div>
     <div id="copen"></div>
     <div class="kpis" id="ckpis"></div>
     <div class="grid g4 mt" id="charts">
@@ -592,6 +593,7 @@ function onClusterData(d, append) {
       if (h.length > 600) h.shift();
     }
   }
+  drawHealthIssues(st);
   drawOpenSlots(st);
   if (st.status !== "ok" && !st.nodes.length) return;
   drawKpis(st);
@@ -758,6 +760,24 @@ function eventsHtml(st) {
 }
 
 // ---------------------------------------------------------------- failover
+// ---------------------------------------------------------------- health reasons
+// Why the cluster isn't Healthy, at the top of the page. Stuck slots have their own panel
+// (drawOpenSlots), so their issues are left out here.
+const STUCK_SLOT_ISSUE = /^slot \d+ is stuck /;
+function drawHealthIssues(st) {
+  const el = $("#cissues");
+  if (!el) return;
+  const issues = st.status === "ok" && st.health !== "ok" ? (st.issues || []).filter((i) => !STUCK_SLOT_ISSUE.test(i)) : [];
+  const label = st.health === "error" ? "Unhealthy" : "Degraded";
+  const html = issues.length ? `<div class="${st.health === "error" ? "error-box" : "warn-box"} health-issues">
+      <b>⚠ ${label}: ${issues.length === 1 ? "1 problem" : `${issues.length} problems`}</b>
+      <ul>${issues.map((i) => `<li>${esc(i)}</li>`).join("")}</ul>
+    </div>` : "";
+  if (el.dataset.html === html) return;
+  el.dataset.html = html;
+  el.innerHTML = html;
+}
+
 // ---------------------------------------------------------------- stuck slots
 // A slot left "importing" or "migrating" by an interrupted slot migration. Redis shows it only
 // in the marked node's own CLUSTER NODES line; it makes nodes disagree and tools flag the cluster.

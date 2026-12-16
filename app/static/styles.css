@@ -366,6 +366,9 @@ body[data-env="development"] { --env: var(--env-development); }
 .node .promote .mono { font-size: 11px; overflow-wrap: anywhere; }
 
 /* stuck slots panel on the cluster page */
+.health-issues { white-space: normal; }
+.health-issues ul { margin: 6px 0 0; padding-left: 20px; color: var(--text); }
+.health-issues li { margin: 2px 0; overflow-wrap: anywhere; }
 .open-slots ul { margin: 6px 0 0; padding-left: 20px; color: var(--text); }
 .open-slots li { margin: 2px 0; }
 .open-slots .row button { color: var(--text); }
