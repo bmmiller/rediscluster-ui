@@ -48,13 +48,13 @@ A self-hosted web UI to monitor and operate **multiple Redis Clusters** from one
 | ![Dashboard dark](docs/screenshots/dashboard-dark.png) Multi-cluster overview (dark) | ![Dashboard light](docs/screenshots/dashboard-light.png) Multi-cluster overview (light) |
 | ![Topology](docs/screenshots/topology-dark.png) Shards, replicas and slot map | ![Failover](docs/screenshots/failover-dark.png) Promoting a replica to master |
 | ![Node metrics](docs/screenshots/node-metrics-dark.png) Per-node metrics table | ![Node details](docs/screenshots/node-details-dark.png) Node drill-down |
-| ![Node charts](docs/screenshots/node-charts-dark.png) Per-node live charts | ![Cluster light](docs/screenshots/cluster-light.png) Cluster view (light) |
+| ![Node charts](docs/screenshots/node-charts-dark.png) Per-node live charts | ![Cluster light](docs/screenshots/cluster-light.png) Cluster dashboard (light) |
 | ![Add cluster](docs/screenshots/add-cluster-light.png) Add a cluster from one node (TLS) | ![Users](docs/screenshots/users-light.png) User management |
 | ![Explorer](docs/screenshots/explorer-dark.png) Data explorer | ![Console](docs/screenshots/console-dark.png) CLI console |
 | ![Configuration](docs/screenshots/configuration-dark.png) Node configuration | ![Certificates](docs/screenshots/certificates-light.png) HTTPS certificate for the UI |
 | ![Email delivery](docs/screenshots/email-light.png) Email delivery (SMTP) | ![Invite](docs/screenshots/invite-light.png) Invite a user by email |
 | ![Audit](docs/screenshots/audit-light.png) Audit log | ![Login](docs/screenshots/login-light.png) Sign-in |
-| ![My settings](docs/screenshots/settings-dark.png) My settings | |
+| ![Settings](docs/screenshots/admin-settings-dark.png) Polling interval per cluster | ![My settings](docs/screenshots/settings-dark.png) My settings |
 
 ## Quick start (Docker, PostgreSQL)
 
