@@ -1,7 +1,7 @@
 # Runtime dependencies. Audited with pip-audit: no known vulnerabilities (2026-12-15).
 fastapi==0.168.1
 starlette==1.10.0
-uvicorn[standard]==0.57.0
+uvicorn[standard]==0.58.0
 SQLAlchemy==2.1.10
 psycopg[binary]==3.3.10
 redis==8.2.1
