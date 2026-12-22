@@ -1,5 +1,5 @@
 # Runtime dependencies. Audited with pip-audit: no known vulnerabilities (2026-12-15).
-fastapi==0.168.1
+fastapi==0.168.3
 starlette==1.10.0
 uvicorn[standard]==0.57.0
 SQLAlchemy==2.1.10
