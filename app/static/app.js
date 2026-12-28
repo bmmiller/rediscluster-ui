@@ -360,69 +360,107 @@ async function renderInvite(token) {
 }
 
 // ---------------------------------------------------------------- dashboard
+// Charts comparing the clusters: [title, column in the history rows, value format]
+const FLEET_CHARTS = [
+  ["Ops / sec", 1, (v) => fmt.short(v)], ["Memory used", 2, (v) => fmt.bytes(v)], ["Connected clients", 3, (v) => fmt.short(v)],
+  ["Network in", 4, (v) => fmt.kbps(v)], ["Network out", 5, (v) => fmt.kbps(v)], ["Keys", 8, (v) => fmt.short(v)],
+];
+const FLEET_COLORS = 8;  // --s1 to --s8
+
 async function renderDashboard() {
   await loadClusters();
+  const hist = S.clusters.length ? (await api("GET", "/api/history")).clusters : {};
   shell(`<div class="page-head"><div class="grow"><h1>Clusters</h1>
       <div class="sub">All monitored Redis Clusters, updated live.</div></div>
       <span class="live" id="live"><span class="dot"></span>live</span>
       ${can("operator") ? '<button class="primary" id="add">＋ Add cluster</button>' : ""}</div>
     <div id="totals"></div>
-    <div class="grid cards mt" id="cards"></div>`, "dash");
+    <div class="cluster-cards mt" id="cards"></div>
+    <div id="fleet"></div>`, "dash");
   if ($("#add")) $("#add").onclick = () => clusterForm();
-  drawDashboard();
-  S.es = openStream("/api/stream", (d) => {
-    const by = Object.fromEntries(d.clusters.map((s) => [s.id, s]));
-    S.clusters.forEach((c) => { if (by[c.id]) c.summary = by[c.id]; });
-    drawDashboard(); updateNavDots();
-  });
-}
-function drawDashboard() {
-  const cards = $("#cards");
-  if (!cards) return;
   if (!S.clusters.length) {
-    cards.outerHTML = `<div class="card empty" id="cards"><h2>No clusters yet</h2>
+    $("#cards").outerHTML = `<div class="card empty" id="cards"><h2>No clusters yet</h2>
       <p>Add a cluster by entering the address of any one of its nodes — the rest of the cluster is discovered automatically.</p>
       ${can("operator") ? '<button class="primary" id="add2">＋ Add your first cluster</button>' : "<p>Ask an operator or admin to add one.</p>"}</div>`;
     if ($("#add2")) $("#add2").onclick = () => clusterForm();
     return;
   }
-  const sums = S.clusters.map((c) => c.summary).filter(Boolean);
-  const tot = (k) => sums.reduce((a, s) => a + ((s.totals || {})[k] || 0), 0);
-  const healthy = sums.filter((s) => s.health === "ok").length;
-  $("#totals").innerHTML = `<div class="kpis">
-    ${kpi("Clusters", `${healthy}/${S.clusters.length}`, "healthy")}
-    ${kpi("Nodes", fmt.num(sums.reduce((a, s) => a + s.node_count, 0)), `${sums.reduce((a, s) => a + s.reachable_count, 0)} reachable`)}
-    ${kpi("Ops / sec", fmt.short(tot("ops")))}
-    ${kpi("Memory", fmt.bytes(tot("used_memory")))}
-    ${kpi("Keys", fmt.short(tot("keys")))}
-    ${kpi("Clients", fmt.num(tot("clients")))}</div>`;
-  cards.innerHTML = S.clusters.map((c) => {
-    const s = c.summary || { health: "pending", totals: {}, issues: [] };
-    const t = s.totals || {};
-    const issue = s.status === "error" ? s.error : (s.issues || [])[0];
-    return `<div class="card cluster-card ${envClass(c)}" data-id="${c.id}" tabindex="0">
-      <div class="top"><span class="name grow">${esc(c.name)}</span>${envBadge(c)}${c.tls_enabled ? '<span class="badge neutral" title="TLS enabled">🔒 TLS</span>' : ""}${healthBadge(s.health)}</div>
-      <div class="muted small mono">${esc(c.seed)} · ${esc((s.versions || []).join(", ") || "–")}</div>
-      <div class="stats">
-        <div><b>${s.master_count ?? "–"} / ${s.replica_count ?? "–"}</b><span>masters / replicas</span></div>
-        <div><b>${fmt.short(t.ops)}</b><span>ops/sec</span></div>
-        <div><b>${fmt.bytes(t.used_memory)}</b><span>memory</span></div>
-        <div><b>${fmt.short(t.keys)}</b><span>keys</span></div>
-        <div><b>${fmt.num(t.clients)}</b><span>clients</span></div>
-        <div><b>${s.slots_covered != null ? ((s.slots_covered / 16384) * 100).toFixed(0) + "%" : "–"}</b><span>slots covered</span></div>
-      </div>
-      ${slotBarFromSummary(s)}
-      <div class="issue mt">${issue ? "⚠ " + esc(issue) : `<span class="muted">✓ No issues · ${s.reachable_count}/${s.node_count} nodes reachable</span>`}</div>
-    </div>`;
-  }).join("");
-  $$(".cluster-card", cards).forEach((el) => {
-    el.onclick = () => go("/cluster/" + el.dataset.id);
-    el.onkeydown = (e) => { if (e.key === "Enter") go("/cluster/" + el.dataset.id); };
+  // The link covers the card and stays in place while the figures under it are redrawn,
+  // so clicks and keyboard focus are never lost to a live update.
+  $("#cards").innerHTML = S.clusters.map((c) => `<div class="card cluster-card ${envClass(c)}">
+    <a class="cover" href="#/cluster/${c.id}" aria-label="Open ${esc(c.name)}"></a><div class="body" data-id="${c.id}"></div></div>`).join("");
+  // A colour belongs to a cluster, in the order they were added. Past the last distinct
+  // colour a line could not be told apart, so further clusters are on their cards only.
+  const drawn = S.clusters.slice(0, FLEET_COLORS);
+  const colors = Object.fromEntries(drawn.map((c) => c.id).sort((x, y) => x - y).map((id, i) => [id, `--s${i + 1}`]));
+  $("#fleet").innerHTML = `<div class="fleet-head mt"><h2>Compared over the last few minutes</h2>
+      <div class="legend">${drawn.map((c) => `<span><i style="background:var(${colors[c.id]})"></i>${esc(c.name)}</span>`).join("")}</div></div>
+    <div class="grid g3">${FLEET_CHARTS.map(([title], i) => `<div class="card chart-card"><h3><span>${title}</span></h3><div class="chart" id="fc-${i}"></div></div>`).join("")}</div>`;
+  S.charts = FLEET_CHARTS.map(([, , format], i) => new LineChart($(`#fc-${i}`), { format }));
+  const drawCharts = () => FLEET_CHARTS.forEach(([, idx], i) => S.charts[i].setSeries(drawn.map((c) => (
+    { label: esc(c.name), color: colors[c.id], data: (hist[c.id] || []).map((r) => [r[0], r[idx]]) }))));
+  drawDashboard();
+  drawCharts();
+  S.es = openStream("/api/stream", (d) => {
+    const by = Object.fromEntries(d.clusters.map((s) => [s.id, s]));
+    S.clusters.forEach((c) => {
+      const s = by[c.id];
+      if (!s) return;
+      c.summary = s;
+      const h = (hist[c.id] ||= []), t = s.totals;
+      if (s.status !== "ok" || (h.length && h[h.length - 1][0] >= s.updated - 0.1)) return;  // failed poll, or already there
+      h.push([s.updated, t.ops, t.used_memory, t.clients, t.in_kbps, t.out_kbps, null, t.hit_rate, t.keys]);
+      if (h.length > 600) h.shift();
+    });
+    drawDashboard(); drawCharts(); updateNavDots();
   });
 }
-function slotBarFromSummary(s) {
-  const pct = ((s.slots_covered || 0) / 16384) * 100;
-  return `<div class="slotbar" title="${fmt.num(s.slots_covered)} / 16384 slots covered"><div style="width:${pct}%;background:var(--ok)"></div></div>`;
+function drawDashboard() {
+  if (!$("#totals")) return;
+  const sums = S.clusters.map((c) => c.summary).filter(Boolean);
+  const sum = (k) => sums.reduce((a, s) => a + (s[k] || 0), 0);
+  const tot = (k) => sums.reduce((a, s) => a + ((s.totals || {})[k] || 0), 0);
+  const healthy = sums.filter((s) => s.health === "ok").length;
+  const hits = tot("keyspace_hits"), lookups = hits + tot("keyspace_misses");
+  $("#totals").innerHTML = `<div class="kpis fill">${[
+    kpi("Clusters", `${healthy}/${S.clusters.length}`, "healthy"),
+    kpi("Nodes", `${sum("reachable_count")}/${sum("node_count")}`, `${sum("master_count")} masters · ${sum("replica_count")} replicas`),
+    kpi("Ops / sec", fmt.short(tot("ops"))),
+    kpi("Memory", fmt.bytes(tot("used_memory"))),
+    kpi("Keys", fmt.short(tot("keys")), `${fmt.short(tot("expires"))} with TTL`),
+    kpi("Clients", fmt.num(tot("clients")), `${fmt.short(tot("rejected_connections"))} rejected`),
+    kpi("Hit rate", fmt.pct(lookups ? (hits / lookups) * 100 : null)),
+    kpi("Network in", fmt.kbps(tot("in_kbps"))),
+    kpi("Network out", fmt.kbps(tot("out_kbps"))),
+    kpi("Evicted", fmt.short(tot("evicted_keys")), `${fmt.short(tot("expired_keys"))} expired`),
+    kpi("Errors", fmt.short(tot("errors_total")), "since start"),
+  ].join("")}</div>`;
+  $$("#cards .body").forEach((el) => {
+    const c = S.clusters.find((x) => x.id === +el.dataset.id);
+    if (c) el.innerHTML = clusterCardHtml(c);
+  });
+}
+function clusterCardHtml(c) {
+  const s = c.summary || { health: "pending" };
+  const t = s.totals || {}, nodes = s.nodes || [];
+  const known = (k) => nodes.map((n) => n[k]).filter((v) => v != null);
+  const cpu = known("cpu_pct"), up = known("uptime");
+  const issues = s.status === "error" ? [s.error] : s.issues || [];
+  const slots = s.slots_covered != null && nodes.length ? (s.slots_covered / 16384) * 100 : null;
+  const stat = (label, value, bad = false) => `<div><b${bad ? ' class="bad"' : ""}>${value}</b><span>${label}</span></div>`;
+  return `<div class="top"><span class="name grow">${esc(c.name)}</span>${envBadge(c)}${c.tls_enabled ? '<span class="badge neutral">🔒 TLS</span>' : ""}${healthBadge(s.health)}</div>
+    <div class="muted small mono">${esc(c.seed)} · ${esc((s.versions || []).join(", ") || "–")}</div>
+    <div class="stats">
+      ${stat("ops/sec", fmt.short(t.ops))}${stat("memory", fmt.bytes(t.used_memory))}${stat("keys", fmt.short(t.keys))}${stat("clients", fmt.num(t.clients))}
+      ${stat("network in", fmt.kbps(t.in_kbps))}${stat("network out", fmt.kbps(t.out_kbps))}${stat("hit rate", fmt.pct(t.hit_rate))}${stat("busiest CPU", cpu.length ? fmt.pct(Math.max(...cpu)) : "–")}
+      ${stat("with TTL", fmt.short(t.expires))}${stat("expired", fmt.short(t.expired_keys))}${stat("evicted", fmt.short(t.evicted_keys))}${stat("errors", fmt.short(t.errors_total))}
+      ${stat("nodes up", `${s.reachable_count ?? "–"}/${s.node_count ?? "–"}`, s.reachable_count < s.node_count)}${stat("slots covered", slots == null ? "–" : `${slots === 100 ? 100 : (Math.floor(slots * 10) / 10).toFixed(1)}%`, slots != null && slots < 100)}${stat("rejected", fmt.short(t.rejected_connections))}${stat("since restart", up.length ? fmt.dur(Math.min(...up)) : "–")}
+    </div>
+    ${nodes.length ? `<table class="mini-nodes"><thead><tr><th>Node</th><th>Ops/s</th><th>Memory</th><th>Clients</th><th>CPU</th><th>Slots / lag</th></tr></thead><tbody>
+      ${nodes.map((n) => `<tr class="${n.role === "replica" ? "rep" : ""}"><td><span class="dot ${esc(n.health)}"></span><span class="role">${{ master: "M", replica: "R" }[n.role] || "?"}</span><span class="mono">${esc(n.addr)}</span></td>
+        ${n.reachable ? `<td>${fmt.short(n.ops)}</td><td>${fmt.bytes(n.used_memory)}</td><td>${fmt.num(n.clients)}</td><td>${fmt.pct(n.cpu_pct)}</td><td>${n.role === "replica" ? fmt.bytes(n.repl_lag_bytes) : fmt.num(n.slot_count)}</td>` : '<td colspan="5" class="bad">unreachable</td>'}</tr>`).join("")}
+    </tbody></table>` : ""}
+    <div class="issue">${issues.length ? issues.map((i) => `<div>⚠ ${esc(i)}</div>`).join("") : s.health === "ok" ? "✓ No issues" : "Waiting for the first poll…"}</div>`;
 }
 const kpi = (label, value, hint = "") => `<div class="kpi"><div class="label">${esc(label)}</div><div class="value">${value}</div>${hint ? `<div class="hint">${esc(hint)}</div>` : ""}</div>`;
 

@@ -137,6 +137,9 @@ def test_list_state_history_and_node_endpoints(admin, fake, no_background):
     lst = admin.get("/api/clusters").json()
     assert lst[0]["summary"]["health"] == "ok"
     assert lst[0]["summary"]["node_count"] == 6
+    nodes = lst[0]["summary"]["nodes"]  # each master, then its replicas
+    assert [n["role"] for n in nodes] == ["master", "replica"] * 3
+    assert all(n["reachable"] and n["used_memory"] and n["addr"] for n in nodes)
 
     st = admin.get(f"/api/clusters/{cid}/state").json()
     assert st["state"]["slots_covered"] == 16384
@@ -146,6 +149,8 @@ def test_list_state_history_and_node_endpoints(admin, fake, no_background):
     # >= 2: the app's background poller may add a row between the manual refreshes
     assert hist["fields"][0] == "ts" and len(hist["rows"]) >= 2
     assert len(hist["nodes"]) == 6
+    every = admin.get("/api/history").json()
+    assert every["fields"] == hist["fields"] and len(every["clusters"][str(cid)]) >= 2
     node_id = st["state"]["nodes"][0]["id"]
     assert len(admin.get(f"/api/clusters/{cid}/history?node={node_id}").json()["rows"]) >= 2
     assert admin.get(f"/api/clusters/{cid}/nodes/unknown").status_code == 404

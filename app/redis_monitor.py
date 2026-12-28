@@ -532,6 +532,7 @@ class ClusterMonitor:
         }
         hits = sum(m["keyspace_hits"] for m in m_ok)
         misses = sum(m["keyspace_misses"] for m in m_ok)
+        agg["keyspace_hits"], agg["keyspace_misses"] = hits, misses
         agg["hit_rate"] = round(hits / (hits + misses) * 100, 2) if hits + misses else None
         versions = sorted({m["version"] for m in m_ok if m.get("version")})
 
@@ -612,7 +613,22 @@ class ClusterMonitor:
             "totals": s.get("totals", {}),
             "cluster_state": (s.get("cluster_info") or {}).get("cluster_state"),
             "tls": self.cfg.tls_enabled,
+            "nodes": self._summary_nodes(),
         }
+
+    def _summary_nodes(self) -> list[dict]:
+        """The figures the overview shows per node: each master followed by its replicas."""
+        by_id = {n["id"]: n for n in self.state.get("nodes", [])}
+        order = [i for s in self.state.get("shards", []) for i in (s["master"], *s["replicas"])]
+        order += [i for i in by_id if i not in order]  # orphan replicas, nodes still joining
+        out = []
+        for n in (by_id[i] for i in order if i in by_id):
+            m = n.get("metrics") or {}
+            out.append({"id": n["id"], "addr": n["addr"], "role": n["role"], "health": n["health"],
+                        "reachable": n["reachable"], "slot_count": n["slot_count"],
+                        "repl_lag_bytes": n["repl_lag_bytes"],
+                        **{k: m.get(k) for k in ("ops", "used_memory", "mem_pct", "clients", "cpu_pct", "uptime")}})
+        return out
 
     def find_node(self, node_id: str) -> dict | None:
         return next((n for n in self.state.get("nodes", []) if n["id"] == node_id), None)

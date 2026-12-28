@@ -23,7 +23,7 @@ from . import security as sec
 from .config import settings
 from .db import AuditLog, Cluster, ClusterNode, User, audit, backend_name, db_session, get_db, init_db, utcnow
 from . import data_tools, mailer, node_config, webtls
-from .redis_monitor import ConnConfig, manager, parse_address_map, probe, public
+from .redis_monitor import HISTORY_FIELDS, ConnConfig, manager, parse_address_map, probe, public
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("rcm")
@@ -655,6 +655,13 @@ def cluster_state(cluster_id: int, _: User = Depends(sec.current_user)):
 @app.get("/api/clusters/{cluster_id}/history")
 def cluster_history(cluster_id: int, node: str | None = None, _: User = Depends(sec.current_user)):
     return _monitor(cluster_id).history_payload(node)
+
+
+@app.get("/api/history")
+def all_history(_: User = Depends(sec.current_user)):
+    """Recent totals of every cluster, for the charts on the overview."""
+    return {"fields": ["ts", *HISTORY_FIELDS],
+            "clusters": {cid: list(m.cluster_history) for cid, m in manager.monitors.items()}}
 
 
 @app.get("/api/clusters/{cluster_id}/nodes/{node_id}")
