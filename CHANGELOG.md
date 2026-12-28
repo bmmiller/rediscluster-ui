@@ -4,6 +4,20 @@ All notable changes to this project are listed here. This file is generated
 from the git history by `scripts/changelog.py`; do not edit it by hand.
 Versions follow calendar versioning: `vYYYY.MM.N`.
 
+## v2026.12.11 — 2026-12-28
+
+### Documentation
+
+- README: retake every screenshot for v2026.12.10 ([`3330dec`](https://github.com/bmmiller/rediscluster-ui/commit/3330dec505a5a8e915ec907e1ad0240ce5e4ed6f59032204b57a0b0f15b1b4a7))
+
+### Other
+
+- Demo TLS cluster: certificates that pass strict verification ([`345cd68`](https://github.com/bmmiller/rediscluster-ui/commit/345cd6823268d079e6694b16e9e1158be1c677a1fc988bdf9de683cd3f17f522))
+- Settings: centre the - and + in the polling buttons ([`aa0c715`](https://github.com/bmmiller/rediscluster-ui/commit/aa0c71523346caf4fc2258a7029f7aff92277c10bb7f15e646e122a1a299e8be))
+- Overview: show far more per cluster and use the whole screen ([`1946482`](https://github.com/bmmiller/rediscluster-ui/commit/194648234c4d181fe9dcf5fbc792ca9df06d4b8aa326a9a5580fe38fc2455252))
+
+**Full diff:** [v2026.12.10...v2026.12.11](https://github.com/bmmiller/rediscluster-ui/compare/v2026.12.10...v2026.12.11)
+
 ## v2026.12.10 — 2026-12-16
 
 ### Other
