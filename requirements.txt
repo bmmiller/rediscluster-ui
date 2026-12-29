@@ -3,7 +3,7 @@ fastapi==0.168.1
 starlette==1.10.0
 uvicorn[standard]==0.57.0
 SQLAlchemy==2.1.10
-psycopg[binary]==3.3.10
+psycopg[binary]==3.3.11
 redis==8.2.1
 argon2-cffi==25.1.0
 cryptography==51.0.1
