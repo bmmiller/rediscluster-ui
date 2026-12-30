@@ -4,6 +4,14 @@ All notable changes to this project are listed here. This file is generated
 from the git history by `scripts/changelog.py`; do not edit it by hand.
 Versions follow calendar versioning: `vYYYY.MM.N`.
 
+## v2026.12.12 — 2026-12-30
+
+### Other
+
+- Overview: fit five clusters in one row ([`e0042b1`](https://github.com/bmmiller/rediscluster-ui/commit/e0042b16dcbdc2571e70cf3fcad7088e1c4aead051d25410a31c20dac600a9a1))
+
+**Full diff:** [v2026.12.11...v2026.12.12](https://github.com/bmmiller/rediscluster-ui/compare/v2026.12.11...v2026.12.12)
+
 ## v2026.12.11 — 2026-12-28
 
 ### Documentation
