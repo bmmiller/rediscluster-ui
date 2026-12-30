@@ -75,7 +75,7 @@ main { padding: 22px 28px 60px; min-width: 0; }
 .cluster-card { position: relative; transition: border-color .15s; }
 .cluster-card .cover { position: absolute; inset: 0; border-radius: inherit; z-index: 1; }
 .cluster-card:hover { border-color: var(--link); }
-.cluster-card .top { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.cluster-card .top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-bottom: 10px; }
 .cluster-card .name { font-weight: 650; font-size: 16px; }
 .cluster-card .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px 10px; margin: 12px 0; }
 .cluster-card .stats div b { display: block; font-size: 15px; white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -92,7 +92,23 @@ main { padding: 22px 28px 60px; min-width: 0; }
 .mini-nodes .mono { font-size: 11.5px; }
 .cluster-card .body { container: ccard / inline-size; }
 @container ccard (min-width: 700px) { .cluster-card .stats { grid-template-columns: repeat(8, minmax(0, 1fr)); } }
-@container ccard (max-width: 350px) { .mini-nodes :is(th, td):is(:nth-child(4), :nth-child(5)) { display: none; } }  /* room for the address */
+/* narrow cards: each node's address gets a line of its own, with its figures under it */
+@container ccard (max-width: 420px) {
+  .mini-nodes, .mini-nodes :is(thead, tbody) { display: block; }
+  .mini-nodes tr { display: grid; grid-template-columns: 8fr 13fr 10fr 10fr 14fr; padding: 4px 0; border-top: 1px solid var(--border); }
+  .mini-nodes thead tr, .mini-nodes tr.rep { border-top: 0; }
+  .mini-nodes :is(th, td) { padding: 0; border: 0; }
+  .mini-nodes td:first-child { grid-column: 1 / -1; max-width: none; }
+  .mini-nodes th:first-child { display: none; }
+  .mini-nodes td[colspan] { grid-column: 1 / -1; }
+}
+/* narrower still: figures as a two-column list, label left and value right */
+@container ccard (max-width: 330px) {
+  .cluster-card .top .name { flex-basis: 100%; }  /* badges go under the name, so the cards line up */
+  .cluster-card .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px 14px; }
+  .cluster-card .stats div { display: flex; flex-direction: row-reverse; justify-content: space-between; align-items: baseline; gap: 4px; white-space: nowrap; }
+  .cluster-card .stats div b { font-size: 12.5px; }
+}
 .fleet-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 20px; margin-bottom: 10px; }
 .fleet-head h2, .fleet-head .legend { margin: 0; }
 
@@ -217,6 +233,22 @@ pre.raw { background: var(--code-bg); border: 1px solid var(--border); padding: 
    Page content adapts to the width of <main> (container queries), not the window, so
    it fits however wide the sidebar is: portrait monitors, split screens, tablets. */
 main { container: main / inline-size; }
+/* overview: five clusters in one row, or three and two; the eleven totals in one row, or six and five */
+@container main (min-width: 1500px) {
+  .cluster-cards .cluster-card { flex-basis: 270px; }
+  .kpis.fill .kpi { flex-basis: 120px; }
+}
+@container main (min-width: 1500px) and (max-width: 1800px) {
+  .kpis.fill .kpi { padding: 12px 10px; }
+  .kpis.fill .value { font-size: 19px; }
+}
+@container main (min-width: 930px) and (max-width: 1499.98px) {
+  .cluster-cards .cluster-card { flex-basis: 290px; min-width: calc((100% - 32px) / 3 - 1px); }
+  .kpis.fill .kpi { min-width: calc((100% - 60px) / 6 - 1px); }
+}
+@container main (min-width: 640.02px) and (max-width: 929.98px) {
+  .kpis.fill .kpi { min-width: calc((100% - 36px) / 4 - 1px); }
+}
 @container main (max-width: 1000px) {
   .g4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .g3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
